@@ -69,7 +69,7 @@ Usage:
 
 ## Building from source
 
-You need the Xcode command line tools.
+You need the Xcode command line tools. `tests/run.sh` runs the tests (CI runs them, plus `./build.sh`, on every push and pull request). Some logic exists twice, once in the zsh CLI and once in Swift; the tests check both copies give the same results.
 
 - `./build.sh` builds `build/FocusLock.app`.
 - `./build.sh --install` installs to `~/Applications` and the CLI to `~/.local/bin`.

@@ -1,0 +1,31 @@
+# input<TAB>expected normalised domain ("-" = rejected). Escapes: \t \n \r \\ \uXXXX
+docs.google.com	docs.google.com
+https://www.Docs.Google.com/document/x	docs.google.com
+HTTP://EXAMPLE.COM	example.com
+www.example.com	example.com
+example.com/path?q=1#frag	example.com
+example.com?q=1	example.com
+example.com#top	example.com
+example.com:8080/x	example.com
+https://user@example.com	-
+example.com.	example.com
+example.com...	example.com
+sub.domain.example.co.uk	sub.domain.example.co.uk
+my-site.io	my-site.io
+www.www.example.com	www.example.com
+wwwexample.com	wwwexample.com
+  example.com  	example.com
+\texample.com\n	example.com
+https://evil.com/?r=http://good.com	evil.com
+localhost	-
+	-
+   	-
+example	-
+.com	-
+exa mple.com	-
+exa_mple.com	-
+例え.jp	-
+ÉXAMPLE.com	-
+ftp://files.example.org/pub	files.example.org
+example..com	-
+127.0.0.1	127.0.0.1

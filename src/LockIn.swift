@@ -94,17 +94,8 @@ struct LockIn {
         return LockIn(apps: apps, domains: domains)
     }
 
-    /// "https://www.Docs.Google.com/document/x" -> "docs.google.com". Must match the CLI's normalise_domain.
-    static func normaliseDomain(_ input: String) -> String? {
-        var s = input.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let r = s.range(of: "://") { s = String(s[r.upperBound...]) }
-        if let i = s.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) { s = String(s[..<i]) }
-        if let i = s.firstIndex(of: ":") { s = String(s[..<i]) }
-        if s.hasPrefix("www.") { s = String(s.dropFirst(4)) }
-        while s.hasSuffix(".") { s.removeLast() }
-        guard s.range(of: "^[a-z0-9-]+(\\.[a-z0-9-]+)+$", options: .regularExpression) != nil else { return nil }
-        return s
-    }
+    /// "https://www.Docs.Google.com/document/x" -> "docs.google.com". See normaliseDomain in Core.swift.
+    static func normaliseDomain(_ input: String) -> String? { FocusLockCore.normaliseDomain(input) }
 
     /// True when the URL is on an allowed domain or one of its subdomains (or no domain is set).
     func allows(urlString: String) -> Bool {
