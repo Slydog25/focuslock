@@ -1910,6 +1910,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                             }
                             if !focused { flLog("restore: window menu pressed=\(pressed), still not in front") }
                         }
+                        // After an earlier window went full screen, this one is on a desktop that isn't
+                        // showing. Activating the app makes macOS switch to the desktop with its windows,
+                        // which focusing one window doesn't always do (Safari, TextEdit, Preview)
+                        if !focused {
+                            app.activate(options: [.activateAllWindows])
+                            for _ in 0..<6 {
+                                usleep(250_000)
+                                _ = FullScreenControl.focusWindow(pid: pid, windowID: wid, element: el)
+                                if blockUntil(0.35, inFront) { focused = true; break }
+                            }
+                            flLog("restore: activate app, in front=\(focused)")
+                        }
                         if focused {
                             usleep(250_000)   // let the switch animation finish
                             method = "focus+ax"
@@ -1929,7 +1941,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                                 ok = blockUntil(1.0, isFull)
                             }
                         } else {
-                            method = "nofocus"
+                            // Not confirmed in front, but the app may still take the request
+                            method = "nofocus+ax"
+                            FullScreenControl.setFullScreen(el, true)
+                            ok = blockUntil(1.0, isFull)
                         }
                     }
                     flLog("restore fullscreen \(id)#\(wid) ok=\(ok) method=\(method) "
