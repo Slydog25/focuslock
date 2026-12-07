@@ -21,6 +21,7 @@ STATE="$SUPPORT/end"
 HASH="$SUPPORT/passcode.sha256"
 TEXTPHRASE="$SUPPORT/textphrase.sha256"
 MSGROWID="$SUPPORT/msgrowid"
+POMODORO="$SUPPORT/pomodoro"
 PLIST="$HOME/Library/LaunchAgents/com.focuslock.agent.plist"
 # Find the app: the bundle this script ships inside (Contents/Resources/focuslock),
 # otherwise the usual install folders.
@@ -45,6 +46,7 @@ Usage:
   focuslock passcode         Generate a new 40-digit passcode
   focuslock textphrase       Set a phrase that unlocks when texted
   focuslock textphrase off   Disable text-message unlock
+  focuslock pomodoro [25/5x4]  Focus/break rounds (minutes; s suffix for seconds)
   focuslock setup            Run the Spotify permission setup
   focuslock help             Show this help
 EOF
@@ -84,6 +86,33 @@ parse_duration() {
   echo "$total"
 }
 
+# Parse a single FOCUS or BREAK value: a number with an optional m or s suffix.
+# Prints seconds, or returns 1 on a malformed value.
+parse_span() {
+  local v="$1"
+  if [[ "$v" =~ ^([0-9]+)m$ ]]; then
+    echo $(( 10#${match[1]} * 60 ))
+  elif [[ "$v" =~ ^([0-9]+)s$ ]]; then
+    echo $(( 10#${match[1]} ))
+  elif [[ "$v" =~ ^([0-9]+)$ ]]; then
+    echo $(( 10#${match[1]} * 60 ))
+  else
+    return 1
+  fi
+}
+
+# Human-friendly duration: "40 sec", "5 min", "1 min 30 sec".
+format_span() {
+  local s="$1"
+  if (( s < 60 )); then
+    printf '%d sec' "$s"
+  elif (( s % 60 == 0 )); then
+    printf '%d min' $(( s / 60 ))
+  else
+    printf '%d min %d sec' $(( s / 60 )) $(( s % 60 ))
+  fi
+}
+
 is_locked() {
   [[ -f "$STATE" ]] || return 1
   local end
@@ -108,6 +137,13 @@ write_plist() {
   <key>LimitLoadToSessionType</key><string>Aqua</string>
 </dict></plist>
 EOF
+}
+
+# Write the LaunchAgent and (re)load it. Shared by start and pomodoro.
+load_agent() {
+  write_plist
+  launchctl bootout "gui/$UID/$LABEL" 2>/dev/null || true
+  launchctl bootstrap "gui/$UID" "$PLIST"
 }
 
 # Seconds from now until the next occurrence of a clock time:
@@ -178,15 +214,78 @@ cmd_start() {
   end=$(( $(date +%s) + secs ))
   printf '%s\n' "$end" > "$STATE"
   rm -f "$MSGROWID"
-  write_plist
-  launchctl bootout "gui/$UID/$LABEL" 2>/dev/null || true
-  launchctl bootstrap "gui/$UID" "$PLIST"
+  rm -f "$POMODORO"
+  load_agent
   printf 'Locked until %s\n' "$(date -r "$end" '+%-I:%M %p')"
+}
+
+cmd_pomodoro() {
+  local spec="${1:-25/5x4}"
+  local focus_part break_part rounds_part
+  if [[ "$spec" =~ ^([^/x]+)(/([^x]+))?(x([0-9]+))?$ ]]; then
+    focus_part="${match[1]}"
+    break_part="${match[3]:-5}"
+    rounds_part="${match[5]:-4}"
+  else
+    echo "Invalid pomodoro spec: $spec (try 25/5x4)" >&2
+    exit 1
+  fi
+  local focus break
+  if ! focus=$(parse_span "$focus_part"); then
+    echo "Invalid focus length: $focus_part" >&2
+    exit 1
+  fi
+  if ! break=$(parse_span "$break_part"); then
+    echo "Invalid break length: $break_part" >&2
+    exit 1
+  fi
+  if [[ ! "$rounds_part" =~ ^[0-9]+$ ]]; then
+    echo "Invalid rounds: $rounds_part" >&2
+    exit 1
+  fi
+  local rounds=$(( 10#$rounds_part ))
+  if (( focus < 10 || focus > 10800 )); then
+    echo "Focus must be between 10 seconds and 180 minutes" >&2
+    exit 1
+  fi
+  if (( break < 10 || break > 3600 )); then
+    echo "Break must be between 10 seconds and 60 minutes" >&2
+    exit 1
+  fi
+  if (( rounds < 1 || rounds > 24 )); then
+    echo "Rounds must be between 1 and 24" >&2
+    exit 1
+  fi
+  local total=$(( rounds * focus + (rounds - 1) * break ))
+  if (( total > 43200 )); then
+    echo "Pomodoro session must be 12h or less" >&2
+    exit 1
+  fi
+  if is_locked; then
+    echo "A lock is already active" >&2
+    exit 1
+  fi
+  if [[ ! -f "$HASH" ]]; then
+    echo "No passcode set. Run: focuslock passcode" >&2
+    exit 1
+  fi
+  mkdir -p "$SUPPORT"
+  local start end
+  start=$(date +%s)
+  end=$(( start + total ))
+  printf '%s %s %s %s\n' "$focus" "$break" "$rounds" "$start" > "$POMODORO"
+  printf '%s\n' "$end" > "$STATE"
+  rm -f "$MSGROWID"
+  load_agent
+  printf 'Pomodoro: %d rounds of %s focus with %s breaks. Ends at %s\n' \
+    "$rounds" "$(format_span "$focus")" "$(format_span "$break")" \
+    "$(date -r "$end" '+%-I:%M %p')"
 }
 
 cmd_unlock() {
   rm -f "$STATE"
   rm -f "$MSGROWID"
+  rm -f "$POMODORO"
   launchctl bootout "gui/$UID/$LABEL" 2>/dev/null || true
   rm -f "$PLIST"
   pkill -x FocusLock 2>/dev/null || true
@@ -199,6 +298,32 @@ cmd_status() {
     end=$(cat "$STATE" | tr -d '[:space:]')
     now=$(date +%s)
     left=$(( end - now ))
+    if [[ -f "$POMODORO" ]]; then
+      local focus break rounds start
+      read -r focus break rounds start < "$POMODORO" || true
+      if [[ "$focus" =~ ^[0-9]+$ && "$break" =~ ^[0-9]+$ && "$rounds" =~ ^[0-9]+$ && "$start" =~ ^[0-9]+$ ]]; then
+        local cycle=$(( focus + break ))
+        local e=$(( now - start ))
+        local r=$(( e / cycle ))
+        local within=$(( e - r * cycle ))
+        local phase phase_end
+        if (( within < focus )); then
+          phase="focus"
+          phase_end=$(( start + r * cycle + focus ))
+        else
+          phase="break"
+          phase_end=$(( start + (r + 1) * cycle ))
+        fi
+        local pleft=$(( phase_end - now ))
+        (( pleft < 0 )) && pleft=0
+        local label="round $(( r + 1 )) of $rounds"
+        [[ "$phase" == break ]] && label="round $(( r + 1 )) of $rounds done"
+        printf 'Pomodoro %s: %s, %d:%02d left (session ends %s)\n' \
+          "$label" "$phase" $(( pleft / 60 )) $(( pleft % 60 )) \
+          "$(date -r "$end" '+%-I:%M %p')"
+        return
+      fi
+    fi
     printf 'Locked, %02d:%02d:%02d left\n' $(( left / 3600 )) $(( (left % 3600) / 60 )) $(( left % 60 ))
   else
     echo "Not locked"
@@ -272,6 +397,7 @@ main() {
     status) cmd_status ;;
     passcode) cmd_passcode ;;
     textphrase) cmd_textphrase "$@" ;;
+    pomodoro) cmd_pomodoro "$@" ;;
     setup) cmd_setup ;;
     help|-h|--help) usage ;;
     *)

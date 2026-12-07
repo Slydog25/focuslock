@@ -61,7 +61,7 @@ final class TutorialController: NSObject, NSWindowDelegate {
              actions: []),
         Page(symbol: "timer",
              title: "Starting a lock",
-             body: "Lock for: pick 30 min, 1 hr, 2 hrs, or Custom… for any length.\n\nLock until: pick a time and FocusLock stays on until then.\n\nA lock can be up to 12 hours long.",
+             body: "Lock for: pick 30 min, 1 hr, 2 hrs, or Custom… for any length.\n\nPomodoro: focus in locked blocks with short breaks between them. Your Mac is unlocked during a break and locks again when it ends.\n\nLock until: pick a time and FocusLock stays on until then. Any lock can be up to 12 hours long.",
              actions: []),
         Page(symbol: "moon.stars.fill",
              title: "While you're locked",

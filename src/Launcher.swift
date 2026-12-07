@@ -45,6 +45,16 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var sheetCaption: NSTextField!
     private var sheetOKButton: NSButton!
 
+    // Pomodoro section
+    private var pomodoroFocusField: NSTextField!
+    private var pomodoroFocusStepper: NSStepper!
+    private var pomodoroBreakField: NSTextField!
+    private var pomodoroBreakStepper: NSStepper!
+    private var pomodoroRoundsField: NSTextField!
+    private var pomodoroRoundsStepper: NSStepper!
+    private var pomodoroButton: NSButton!
+    private var pomodoroCaption: NSTextField!
+
     // Until section
     private var untilPicker: NSDatePicker!
     private var untilButton: NSButton!
@@ -81,7 +91,10 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         refreshDuration()
         refreshUntil()
         untilTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refreshUntil() }
+            Task { @MainActor in
+                self?.refreshUntil()
+                self?.refreshPomodoro()
+            }
         }
 
         // First launch: walk through the tutorial once
@@ -166,13 +179,13 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         mainMenu.addItem(helpMenuItem)
         let helpMenu = NSMenu(title: "Help")
         helpMenuItem.submenu = helpMenu
-        helpMenu.addItem(withTitle: "FocusLock Help", action: #selector(showHelp(_:)), keyEquivalent: "?")
+        helpMenu.addItem(withTitle: "FocusLock Help", action: #selector(openTutorial(_:)), keyEquivalent: "?").target = self
         NSApp.helpMenu = helpMenu
 
         NSApp.mainMenu = mainMenu
     }
 
-    @objc func showHelp(_ sender: Any?) {
+    @objc func openTutorial(_ sender: Any?) {
         TutorialController.shared.show()
     }
 
@@ -251,7 +264,59 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         durationButton.keyEquivalent = "\r"
         stack.addArrangedSubview(durationButton)
 
-        // 4. Lock until
+        // 4. Pomodoro
+        stack.addArrangedSubview(sectionTitle("Pomodoro"))
+
+        let pomodoroRow = NSStackView()
+        pomodoroRow.orientation = .horizontal
+        pomodoroRow.alignment = .centerY
+        pomodoroRow.spacing = 6
+
+        pomodoroRow.addArrangedSubview(label("Focus"))
+        pomodoroFocusField = makeNumberField(max: 120)
+        pomodoroRow.addArrangedSubview(pomodoroFocusField)
+        pomodoroFocusStepper = makeStepper(min: 5, max: 120, increment: 5, wraps: false)
+        pomodoroFocusStepper.target = self
+        pomodoroFocusStepper.action = #selector(pomodoroFocusStepperChanged)
+        pomodoroRow.addArrangedSubview(pomodoroFocusStepper)
+        pomodoroRow.addArrangedSubview(label("min"))
+
+        pomodoroRow.addArrangedSubview(label("Break"))
+        pomodoroBreakField = makeNumberField(max: 30)
+        pomodoroRow.addArrangedSubview(pomodoroBreakField)
+        pomodoroBreakStepper = makeStepper(min: 1, max: 30, increment: 1, wraps: false)
+        pomodoroBreakStepper.target = self
+        pomodoroBreakStepper.action = #selector(pomodoroBreakStepperChanged)
+        pomodoroRow.addArrangedSubview(pomodoroBreakStepper)
+        pomodoroRow.addArrangedSubview(label("min"))
+
+        pomodoroRow.addArrangedSubview(label("Rounds"))
+        pomodoroRoundsField = makeNumberField(max: 12)
+        pomodoroRow.addArrangedSubview(pomodoroRoundsField)
+        pomodoroRoundsStepper = makeStepper(min: 1, max: 12, increment: 1, wraps: false)
+        pomodoroRoundsStepper.target = self
+        pomodoroRoundsStepper.action = #selector(pomodoroRoundsStepperChanged)
+        pomodoroRow.addArrangedSubview(pomodoroRoundsStepper)
+
+        stack.addArrangedSubview(pomodoroRow)
+
+        pomodoroButton = NSButton(title: "Start Pomodoro", target: self, action: #selector(startPomodoro))
+        pomodoroButton.bezelStyle = .rounded
+        stack.addArrangedSubview(pomodoroButton)
+
+        pomodoroCaption = caption("")
+        stack.addArrangedSubview(pomodoroCaption)
+
+        // Defaults: 25 / 5 / 4
+        pomodoroFocusField.integerValue = 25
+        pomodoroFocusStepper.integerValue = 25
+        pomodoroBreakField.integerValue = 5
+        pomodoroBreakStepper.integerValue = 5
+        pomodoroRoundsField.integerValue = 4
+        pomodoroRoundsStepper.integerValue = 4
+        refreshPomodoro()
+
+        // 5. Lock until
         stack.addArrangedSubview(sectionTitle("Lock until"))
 
         untilPicker = NSDatePicker()
@@ -274,7 +339,7 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         textUnlockLabel = footer
         footer.font = NSFont.systemFont(ofSize: 11)
         footer.textColor = .tertiaryLabelColor
-        let helpButton = NSButton(title: "", target: self, action: #selector(showHelp(_:)))
+        let helpButton = NSButton(title: "", target: self, action: #selector(openTutorial(_:)))
         helpButton.bezelStyle = .helpButton
         helpButton.toolTip = "FocusLock Help"
         let footerSpacer = NSView()
@@ -605,6 +670,15 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         } else if field === sheetMinutesField {
             sheetMinutesStepper.integerValue = sheetMinutes
             refreshSheetValidation()
+        } else if field === pomodoroFocusField {
+            pomodoroFocusStepper.integerValue = pomodoroFocus
+            refreshPomodoro()
+        } else if field === pomodoroBreakField {
+            pomodoroBreakStepper.integerValue = pomodoroBreak
+            refreshPomodoro()
+        } else if field === pomodoroRoundsField {
+            pomodoroRoundsStepper.integerValue = pomodoroRounds
+            refreshPomodoro()
         }
     }
 
@@ -629,6 +703,53 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         customSheet = nil
         window.endSheet(sheet)
         sheet.orderOut(nil)
+    }
+
+    // MARK: - Pomodoro
+
+    private var pomodoroFocus: Int { max(5, min(120, pomodoroFocusField.integerValue)) }
+    private var pomodoroBreak: Int { max(1, min(30, pomodoroBreakField.integerValue)) }
+    private var pomodoroRounds: Int { max(1, min(12, pomodoroRoundsField.integerValue)) }
+
+    @objc private func pomodoroFocusStepperChanged() {
+        pomodoroFocusField.integerValue = pomodoroFocusStepper.integerValue
+        refreshPomodoro()
+    }
+
+    @objc private func pomodoroBreakStepperChanged() {
+        pomodoroBreakField.integerValue = pomodoroBreakStepper.integerValue
+        refreshPomodoro()
+    }
+
+    @objc private func pomodoroRoundsStepperChanged() {
+        pomodoroRoundsField.integerValue = pomodoroRoundsStepper.integerValue
+        refreshPomodoro()
+    }
+
+    private func refreshPomodoro() {
+        let f = pomodoroFocus
+        let b = pomodoroBreak
+        let r = pomodoroRounds
+        let total = r * f + (r - 1) * b
+        let tooLong = total > 12 * 60
+        pomodoroButton.isEnabled = !tooLong
+        if tooLong {
+            pomodoroCaption.stringValue = "Too long: 12 hours max"
+            return
+        }
+        let end = Date().addingTimeInterval(TimeInterval(total * 60))
+        let formatter = DateFormatter()
+        formatter.dateFormat = "h:mm a"
+        let roundsText = r == 1 ? "1 round" : "\(r) rounds"
+        pomodoroCaption.stringValue = "\(roundsText) · \(durationText(total)) · ends \(formatter.string(from: end))"
+    }
+
+    @objc private func startPomodoro() {
+        let f = pomodoroFocus
+        let b = pomodoroBreak
+        let r = pomodoroRounds
+        guard r * f + (r - 1) * b <= 12 * 60 else { return }
+        startLock(arguments: ["pomodoro", "\(f)/\(b)x\(r)"])
     }
 
     // MARK: - Until
@@ -684,6 +805,10 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
     // MARK: - Start lock
 
     private func startLock(seconds: Int) {
+        startLock(arguments: ["start", "\(seconds)s"])
+    }
+
+    private func startLock(arguments: [String]) {
         guard let cli = Bundle.main.url(forResource: "focuslock", withExtension: nil) else {
             showError("Couldn't start the lock", "FocusLock is missing its helper; reinstall it.")
             return
@@ -691,7 +816,7 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        proc.arguments = [cli.path, "start", "\(seconds)s"]
+        proc.arguments = [cli.path] + arguments
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = pipe

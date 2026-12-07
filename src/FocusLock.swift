@@ -29,6 +29,7 @@ let supportDir: URL = {
     return base.appendingPathComponent("FocusLock", isDirectory: true)
 }()
 let stateFile = supportDir.appendingPathComponent("end")
+let pomodoroFile = supportDir.appendingPathComponent("pomodoro")
 let hashFile = supportDir.appendingPathComponent("passcode.sha256")
 let textPhraseFile = supportDir.appendingPathComponent("textphrase.sha256")
 let msgRowIDFile = supportDir.appendingPathComponent("msgrowid")
@@ -53,6 +54,43 @@ func sha256Hex(_ text: String) -> String {
 
 func ensureSupportDir() {
     try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
+}
+
+// MARK: - Pomodoro
+
+// Must match the CLI/launcher: one line "FOCUS_SECS BREAK_SECS ROUNDS START_EPOCH".
+struct Pomodoro {
+    let focus: TimeInterval
+    let brk: TimeInterval
+    let rounds: Int
+    let start: Date
+
+    static func load() -> Pomodoro? {
+        guard let str = try? String(contentsOf: pomodoroFile, encoding: .utf8) else { return nil }
+        let parts = str.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: { $0.isWhitespace })
+        guard parts.count == 4,
+              let focus = TimeInterval(parts[0]), focus > 0,
+              let brk = TimeInterval(parts[1]), brk >= 0,
+              let rounds = Int(parts[2]), rounds > 0,
+              let startEpoch = TimeInterval(parts[3]) else { return nil }
+        return Pomodoro(focus: focus, brk: brk, rounds: rounds,
+                        start: Date(timeIntervalSince1970: startEpoch))
+    }
+
+    func phase(at now: Date) -> (isBreak: Bool, round: Int, phaseEnd: Date) {
+        let cycle = focus + brk
+        let e = now.timeIntervalSince(start)
+        let r = Int(floor(e / cycle))
+        let within = e - Double(r) * cycle
+        if within < focus {
+            let end = start.addingTimeInterval(Double(r) * cycle + focus)
+            return (false, r + 1, end)
+        } else {
+            let end = start.addingTimeInterval(Double(r + 1) * cycle)
+            return (true, r + 1, end)
+        }
+    }
 }
 
 // MARK: - System volume
@@ -684,6 +722,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     var textStatusLabel: NSTextField?
     var lastTextStatus: TextWatcher.Status = .disabled
 
+    // Pomodoro
+    var pomodoro: Pomodoro?
+    var inBreak = false
+    var breakPanel: NSPanel?
+    var breakLabel: NSTextField?
+    var breakSubLabel: NSTextField?
+    var focusTitleLabels: [NSTextField] = []
+
     // Battery
     var batteryImageViews: [NSImageView] = []
     var batteryLabels: [NSTextField] = []
@@ -717,6 +763,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         if let field = passField {
             mainWindow?.makeFirstResponder(field)
         }
+        tick()
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
                                                name: NSApplication.didChangeScreenParametersNotification,
                                                object: nil)
@@ -771,7 +818,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        applyKiosk()
+        if !inBreak { applyKiosk() }
     }
 
     func applyKiosk() {
@@ -798,6 +845,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     func cleanupAndExit() -> Never {
         textWatcher?.stop()
         try? FileManager.default.removeItem(at: stateFile)
+        try? FileManager.default.removeItem(at: pomodoroFile)
         try? FileManager.default.removeItem(at: msgRowIDFile)
         try? FileManager.default.removeItem(at: agentPlist)
         allowQuit = true
@@ -807,6 +855,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     // MARK: Windows
 
     @objc func screensChanged() {
+        if inBreak { return }   // exitBreak() rebuilds the windows for the new screens
         buildWindows()
     }
 
@@ -815,6 +864,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         windows.removeAll()
         countdownLabels.removeAll()
         unlockNoteLabels.removeAll()
+        focusTitleLabels.removeAll()
         artLayers.removeAll()
         dimLayers.removeAll()
         batteryImageViews.removeAll()
@@ -943,6 +993,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 .kern: 2.5])
             applyShadow(focusLabel)
             header.addArrangedSubview(focusLabel)
+            focusTitleLabels.append(focusLabel)
             _ = makeCountdown(into: header)
 
             // --- Bottom: emergency unlock ---
@@ -1175,6 +1226,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     // MARK: Tick
 
     func tick() {
+        if let end = readEndTime() {
+            endTime = end
+        } else {
+            cleanupAndExit()
+        }
+        if Date() >= endTime {
+            cleanupAndExit()
+        }
+
+        pomodoro = Pomodoro.load()
+        if let session = pomodoro {
+            let phase = session.phase(at: Date())
+            if phase.isBreak && !inBreak {
+                enterBreak()
+            } else if !phase.isBreak && inBreak {
+                exitBreak()
+            }
+            if inBreak {
+                updateBreakPanel(session: session, phase: phase)
+                return
+            }
+        } else if inBreak {
+            exitBreak()
+        }
+
         // A full-screen app can pull the user onto a Space the lock windows are not on; recreate them there
         if let mw = mainWindow, !mw.isOnActiveSpace { buildWindows() }
         if !NSApp.isActive || mainWindow?.isKeyWindow != true {
@@ -1184,15 +1260,105 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         for w in windows { w.orderFrontRegardless() }
         applyKiosk()
 
-        if let end = readEndTime() {
-            endTime = end
-        } else {
-            cleanupAndExit()
-        }
-        if Date() >= endTime {
-            cleanupAndExit()
-        }
         updateCountdown()
+    }
+
+    // MARK: Pomodoro break
+
+    func enterBreak() {
+        inBreak = true
+        for w in windows { w.orderOut(nil) }
+        NSApp.presentationOptions = []
+        NSSound(named: "Glass")?.play()
+        showBreakPanel()
+        NSApp.deactivate()   // give the keyboard back to whatever app is underneath
+    }
+
+    func exitBreak() {
+        inBreak = false
+        breakPanel?.orderOut(nil)
+        breakPanel?.close()
+        breakPanel = nil
+        breakLabel = nil
+        breakSubLabel = nil
+        NSSound(named: "Glass")?.play()
+        buildWindows()
+        applyKiosk()
+        NSApp.activate(ignoringOtherApps: true)
+        mainWindow?.makeKeyAndOrderFront(nil)
+        if let field = passField {
+            mainWindow?.makeFirstResponder(field)
+        }
+    }
+
+    func showBreakPanel() {
+        if breakPanel != nil { return }
+
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 250, height: 64),
+                            styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        panel.isMovableByWindowBackground = true
+        panel.hasShadow = true
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.isReleasedWhenClosed = false
+
+        let effect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 250, height: 64))
+        effect.material = .hudWindow
+        effect.state = .active
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = 14
+        effect.layer?.masksToBounds = true
+        effect.autoresizingMask = [.width, .height]
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 2
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        effect.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.centerXAnchor.constraint(equalTo: effect.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: effect.centerYAnchor)
+        ])
+
+        let title = NSTextField(labelWithString: "Break · 0:00")
+        title.font = NSFont.monospacedDigitSystemFont(ofSize: 17, weight: .semibold)
+        title.textColor = .white
+        title.alignment = .center
+        stack.addArrangedSubview(title)
+        breakLabel = title
+
+        let sub = NSTextField(labelWithString: "")
+        sub.font = NSFont.systemFont(ofSize: 12)
+        sub.textColor = NSColor.white.withAlphaComponent(0.7)
+        sub.alignment = .center
+        stack.addArrangedSubview(sub)
+        breakSubLabel = sub
+
+        panel.contentView = effect
+
+        if let screen = NSScreen.screens.first {
+            let vf = screen.visibleFrame
+            let x = vf.maxX - 250 - 16
+            let y = vf.maxY - 64 - 16
+            panel.setFrameOrigin(NSPoint(x: x, y: y))
+        }
+
+        panel.orderFrontRegardless()
+        breakPanel = panel
+    }
+
+    func updateBreakPanel(session: Pomodoro, phase: (isBreak: Bool, round: Int, phaseEnd: Date)) {
+        guard let label = breakLabel, let sub = breakSubLabel else { return }
+        let remaining = max(0, Int(phase.phaseEnd.timeIntervalSinceNow.rounded(.up)))
+        let m = remaining / 60
+        let s = remaining % 60
+        label.stringValue = String(format: "Break · %d:%02d", m, s)
+        let nextRound = min(phase.round + 1, session.rounds)
+        sub.stringValue = "Locks again for round \(nextRound) of \(session.rounds)"
     }
 
     func toggleClock() {
@@ -1202,6 +1368,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }
 
     func updateCountdown() {
+        // With a pomodoro session the countdown targets the current focus phase's end.
+        var target = endTime
+        var phaseEnd: Date? = nil
+        if let session = pomodoro {
+            let phase = session.phase(at: Date())
+            if !phase.isBreak {
+                target = phase.phaseEnd
+                phaseEnd = phase.phaseEnd
+            }
+        }
+
+        for label in focusTitleLabels {
+            if let session = pomodoro {
+                let phase = session.phase(at: Date())
+                let round = min(max(phase.round, 1), session.rounds)
+                label.attributedStringValue = NSAttributedString(
+                    string: "ROUND \(round) OF \(session.rounds)", attributes: [
+                        .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+                        .foregroundColor: NSColor.white.withAlphaComponent(0.6),
+                        .kern: 2.5])
+            } else {
+                label.attributedStringValue = NSAttributedString(
+                    string: "FOCUS MODE", attributes: [
+                        .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+                        .foregroundColor: NSColor.white.withAlphaComponent(0.6),
+                        .kern: 2.5])
+            }
+        }
+
         if showClock {
             let clockFormatter = DateFormatter()
             clockFormatter.dateFormat = "h:mm"
@@ -1209,7 +1404,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
             let unlockFormatter = DateFormatter()
             unlockFormatter.dateFormat = "h:mm a"
-            let unlockText = "Unlocks at " + unlockFormatter.string(from: endTime)
+            let noteTime = phaseEnd ?? endTime
+            let isBreakNext = phaseEnd != nil && noteTime < endTime
+            let unlockText = (isBreakNext ? "Break at " : "Unlocks at ")
+                + unlockFormatter.string(from: noteTime)
 
             for label in countdownLabels {
                 label.stringValue = clockText
@@ -1219,7 +1417,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 note.isHidden = false
             }
         } else {
-            let remaining = max(0, Int(endTime.timeIntervalSinceNow))
+            let remaining = max(0, Int(target.timeIntervalSinceNow))
             let h = remaining / 3600
             let m = (remaining % 3600) / 60
             let s = remaining % 60

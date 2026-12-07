@@ -11,6 +11,7 @@ The core idea is accountability. You give your 40-digit emergency code to someon
 ## Features
 
 - Lock for 30 min, 1 hr, 2 hrs, a custom length, or until a set time. A lock can be up to 12 hours.
+- Pomodoro mode: locked focus blocks (25 min by default) with short breaks in between. Your Mac is unlocked during a break, with a small countdown in the corner, and locks again when the break ends.
 - Full-screen lock on every display that blocks Cmd-Tab, Force Quit, the Dock and the menu bar.
 - Spotify play, pause, skip and volume controls, with the album art as the background.
 - Click the timer to switch between the countdown and the clock.
@@ -54,6 +55,7 @@ Usage:
   focuslock passcode         Generate a new 40-digit passcode
   focuslock textphrase       Set a phrase that unlocks when texted
   focuslock textphrase off   Disable text-message unlock
+  focuslock pomodoro [25/5x4]  Focus/break rounds (minutes; s suffix for seconds)
   focuslock setup            Run the Spotify permission setup
   focuslock help             Show this help
 ```
