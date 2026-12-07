@@ -54,6 +54,7 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var pomodoroRoundsStepper: NSStepper!
     private var pomodoroButton: NSButton!
     private var pomodoroCaption: NSTextField!
+    private var suggestionsWindow: NSWindow?
 
     // Until section
     private var untilPicker: NSDatePicker!
@@ -300,9 +301,20 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
 
         stack.addArrangedSubview(pomodoroRow)
 
+        let pomodoroButtons = NSStackView()
+        pomodoroButtons.orientation = .horizontal
+        pomodoroButtons.alignment = .centerY
+        pomodoroButtons.spacing = 8
+
         pomodoroButton = NSButton(title: "Start Pomodoro", target: self, action: #selector(startPomodoro))
         pomodoroButton.bezelStyle = .rounded
-        stack.addArrangedSubview(pomodoroButton)
+        pomodoroButtons.addArrangedSubview(pomodoroButton)
+
+        let suggestionsButton = NSButton(title: "Suggestions…", target: self, action: #selector(showSuggestions))
+        suggestionsButton.bezelStyle = .rounded
+        pomodoroButtons.addArrangedSubview(suggestionsButton)
+
+        stack.addArrangedSubview(pomodoroButtons)
 
         pomodoroCaption = caption("")
         stack.addArrangedSubview(pomodoroCaption)
@@ -750,6 +762,232 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         let r = pomodoroRounds
         guard r * f + (r - 1) * b <= 12 * 60 else { return }
         startLock(arguments: ["pomodoro", "\(f)/\(b)x\(r)"])
+    }
+
+    // MARK: - Pomodoro suggestions
+
+    private struct PomodoroPreset {
+        let name: String
+        let settings: String
+        let focus: Int
+        let breakMinutes: Int
+        let rounds: Int
+        let why: String
+        let evidence: String
+    }
+
+    private static let pomodoroPresets: [PomodoroPreset] = [
+        PomodoroPreset(
+            name: "Classic",
+            settings: "25 min focus · 5 min break · 4 rounds",
+            focus: 25, breakMinutes: 5, rounds: 4,
+            why: "The standard Pomodoro. Fixed breaks like these lowered fatigue and kept motivation higher than taking breaks whenever you felt like it.",
+            evidence: "Tested in a study of students (Biwer et al., 2023, 24/6 min)"),
+        PomodoroPreset(
+            name: "Short sprints",
+            settings: "12 min focus · 3 min break · 6 rounds",
+            focus: 12, breakMinutes: 3, rounds: 6,
+            why: "For days when it's hard to get started or your focus keeps slipping. Short fixed blocks did as well as the classic setup in the same study.",
+            evidence: "Tested in the same study (Biwer et al., 2023, 12/3 min)"),
+        PomodoroPreset(
+            name: "Deep work",
+            settings: "50 min focus · 10 min break · 3 rounds",
+            focus: 50, breakMinutes: 10, rounds: 3,
+            why: "For writing, coding or problem sets where 25 minutes cuts you off mid-thought. Longer breaks were linked to bigger performance gains, and draining work may need 10+ minutes to recover.",
+            evidence: "Indirect: review of 22 studies on short breaks (Albulescu et al., 2022)"),
+        PomodoroPreset(
+            name: "52/17",
+            settings: "52 min focus · 17 min break · 3 rounds",
+            focus: 52, breakMinutes: 17, rounds: 3,
+            why: "The average rhythm of the most productive users in one company's time-tracking data. Popular, but it's an observation, not an experiment.",
+            evidence: "Weak: DeskTime user data, 2014, not peer reviewed")
+    ]
+
+    private static let sourceLinks: [(title: String, url: String)] = [
+        ("Biwer 2023", "https://pubmed.ncbi.nlm.nih.gov/36859717/"),
+        ("Albulescu 2022", "https://pmc.ncbi.nlm.nih.gov/articles/PMC9432722/"),
+        ("Smits 2025", "https://pmc.ncbi.nlm.nih.gov/articles/PMC12292963/"),
+        ("DeskTime", "https://desktime.com/blog/52-17")
+    ]
+
+    @objc private func showSuggestions() {
+        if let existing = suggestionsWindow {
+            existing.makeKeyAndOrderFront(nil)
+            return
+        }
+
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 100),
+                         styleMask: [.titled, .closable],
+                         backing: .buffered, defer: false)
+        w.title = "Pomodoro Suggestions"
+        w.isReleasedWhenClosed = false
+        w.appearance = NSAppearance(named: .darkAqua)
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 12
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        let content = NSView()
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20)
+        ])
+        w.contentView = content
+
+        let headline = NSTextField(labelWithString: "Suggested settings")
+        headline.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+        stack.addArrangedSubview(headline)
+
+        for (index, preset) in Self.pomodoroPresets.enumerated() {
+            stack.addArrangedSubview(makePresetCard(preset, tag: index))
+        }
+
+        let researchTitle = NSTextField(labelWithString: "What the research says")
+        researchTitle.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        stack.addArrangedSubview(researchTitle)
+
+        let researchBody = NSTextField(wrappingLabelWithString:
+            "No study has found one best ratio. The clearest finding is that planning breaks in advance beats waiting until you feel tired. Results aren't unanimous: a 2025 study found fixed short breaks made fatigue rise faster than self-chosen ones, with no difference in how much got done. If a setup feels draining, try longer blocks.")
+        researchBody.font = NSFont.systemFont(ofSize: 12)
+        researchBody.textColor = .secondaryLabelColor
+        researchBody.preferredMaxLayoutWidth = 480
+        stack.addArrangedSubview(researchBody)
+
+        let sourcesRow = NSStackView()
+        sourcesRow.orientation = .horizontal
+        sourcesRow.alignment = .centerY
+        sourcesRow.spacing = 10
+
+        let sourcesLabel = NSTextField(labelWithString: "Sources:")
+        sourcesLabel.font = NSFont.systemFont(ofSize: 11)
+        sourcesLabel.textColor = .secondaryLabelColor
+        sourcesRow.addArrangedSubview(sourcesLabel)
+
+        for (index, source) in Self.sourceLinks.enumerated() {
+            let b = NSButton(title: source.title, target: self, action: #selector(openSource(_:)))
+            b.isBordered = false
+            b.font = NSFont.systemFont(ofSize: 11)
+            b.contentTintColor = .linkColor
+            b.tag = index
+            sourcesRow.addArrangedSubview(b)
+        }
+        stack.addArrangedSubview(sourcesRow)
+
+        content.layoutSubtreeIfNeeded()
+        let fitting = content.fittingSize
+        w.setContentSize(NSSize(width: 520, height: fitting.height))
+
+        // Position to the right of the launcher if it fits, else centered.
+        if let screen = window.screen ?? NSScreen.main {
+            let visible = screen.visibleFrame
+            let launcher = window.frame
+            let gap: CGFloat = 12
+            let x = launcher.maxX + gap
+            if x + w.frame.width <= visible.maxX {
+                let y = launcher.maxY - w.frame.height
+                w.setFrameOrigin(NSPoint(x: x, y: max(visible.minY, y)))
+            } else {
+                w.center()
+            }
+        } else {
+            w.center()
+        }
+
+        suggestionsWindow = w
+        w.makeKeyAndOrderFront(nil)
+    }
+
+    private func makePresetCard(_ preset: PomodoroPreset, tag: Int) -> NSView {
+        // Plain layered view: NSBox's content view collapses under Auto Layout
+        let box = NSView()
+        box.wantsLayer = true
+        box.layer?.cornerRadius = 10
+        box.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
+        box.layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        box.layer?.borderWidth = 1
+        box.translatesAutoresizingMaskIntoConstraints = false
+        box.widthAnchor.constraint(equalToConstant: 480).isActive = true
+
+        let leftStack = NSStackView()
+        leftStack.orientation = .vertical
+        leftStack.alignment = .leading
+        leftStack.spacing = 4
+        leftStack.translatesAutoresizingMaskIntoConstraints = false
+        leftStack.widthAnchor.constraint(equalToConstant: 380).isActive = true  // lines up the Use buttons
+
+        let titleLine = NSMutableAttributedString(
+            string: preset.name,
+            attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+                         .foregroundColor: NSColor.labelColor])
+        titleLine.append(NSAttributedString(
+            string: "  " + preset.settings,
+            attributes: [.font: NSFont.systemFont(ofSize: 13),
+                         .foregroundColor: NSColor.secondaryLabelColor]))
+        let titleLabel = NSTextField(labelWithAttributedString: titleLine)
+        titleLabel.lineBreakMode = .byWordWrapping
+        titleLabel.maximumNumberOfLines = 0
+        leftStack.addArrangedSubview(titleLabel)
+
+        let whyLabel = NSTextField(wrappingLabelWithString: preset.why)
+        whyLabel.font = NSFont.systemFont(ofSize: 12)
+        whyLabel.textColor = .labelColor
+        whyLabel.preferredMaxLayoutWidth = 370
+        leftStack.addArrangedSubview(whyLabel)
+
+        let evidenceLabel = NSTextField(wrappingLabelWithString: preset.evidence)
+        evidenceLabel.font = NSFont.systemFont(ofSize: 11)
+        evidenceLabel.textColor = .secondaryLabelColor
+        evidenceLabel.preferredMaxLayoutWidth = 370
+        leftStack.addArrangedSubview(evidenceLabel)
+
+        let useButton = NSButton(title: "Use", target: self, action: #selector(usePreset(_:)))
+        useButton.bezelStyle = .rounded
+        useButton.tag = tag
+        useButton.setContentHuggingPriority(.required, for: .horizontal)
+
+        let row = NSStackView(views: [leftStack, useButton])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 12
+        row.translatesAutoresizingMaskIntoConstraints = false
+
+        box.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 12),
+            row.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -12),
+            row.topAnchor.constraint(equalTo: box.topAnchor, constant: 12),
+            row.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -12)
+        ])
+        return box
+    }
+
+    @objc private func usePreset(_ sender: NSButton) {
+        let index = sender.tag
+        guard index >= 0 && index < Self.pomodoroPresets.count else { return }
+        let preset = Self.pomodoroPresets[index]
+
+        pomodoroFocusField.integerValue = preset.focus
+        pomodoroFocusStepper.integerValue = preset.focus
+        pomodoroBreakField.integerValue = preset.breakMinutes
+        pomodoroBreakStepper.integerValue = preset.breakMinutes
+        pomodoroRoundsField.integerValue = preset.rounds
+        pomodoroRoundsStepper.integerValue = preset.rounds
+        refreshPomodoro()
+
+        suggestionsWindow?.close()
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func openSource(_ sender: NSButton) {
+        let index = sender.tag
+        guard index >= 0 && index < Self.sourceLinks.count,
+              let url = URL(string: Self.sourceLinks[index].url) else { return }
+        NSWorkspace.shared.open(url)
     }
 
     // MARK: - Until

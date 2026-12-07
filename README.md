@@ -12,6 +12,7 @@ The core idea is accountability. You give your 40-digit emergency code to someon
 
 - Lock for 30 min, 1 hr, 2 hrs, a custom length, or until a set time. A lock can be up to 12 hours.
 - Pomodoro mode: locked focus blocks (25 min by default) with short breaks in between. Your Mac is unlocked during a break, with a small countdown in the corner, and locks again when the break ends.
+- Pomodoro suggestions: presets drawn from break-taking research (classic 25/5, short 12/3 sprints, 50/10 deep work, 52/17), each labelled with how strong its evidence is and linked to its source.
 - Full-screen lock on every display that blocks Cmd-Tab, Force Quit, the Dock and the menu bar.
 - Spotify play, pause, skip and volume controls, with the album art as the background.
 - Click the timer to switch between the countdown and the clock.
