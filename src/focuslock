@@ -220,6 +220,15 @@ is_supported_browser() {
   esac
 }
 
+# True for well-known browsers whose tabs FocusLock can't read (they'd bypass a website lock).
+# The lock itself also drops any other app that opens web pages when websites are set.
+is_unsupported_browser() {
+  case "$1" in
+    org.mozilla.*|app.zen-browser.*|com.operasoftware.*|com.kagi.kagimacOS|org.chromium.Chromium|com.google.Chrome.*|company.thebrowser.dia|net.waterfox.*|org.torproject.*|com.duckduckgo.*|org.librewolf.*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # Validate lock-in options and resolve LI_BUNDLES / LI_DOMAINS. Run before writing files.
 check_lockin() {
   LI_BUNDLES=()
@@ -259,6 +268,12 @@ check_lockin() {
       echo "Website lock works with Safari, Chrome, Arc, Brave, Edge and Vivaldi" >&2
       exit 1
     fi
+    for b in "${LI_BUNDLES[@]}"; do
+      if is_unsupported_browser "$b"; then
+        echo "$(app_name_for "$b") can't be used with a website lock (its tabs can't be checked). Use Safari, Chrome, Arc, Brave, Edge or Vivaldi." >&2
+        exit 1
+      fi
+    done
   fi
 }
 

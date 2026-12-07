@@ -136,35 +136,56 @@ enum SystemVolume {
 // MARK: - AppleScript helper
 
 final class ScriptRunner {
-    static let shared = ScriptRunner()
-    private let queue = DispatchQueue(label: "com.focuslock.script")
+    static let shared = ScriptRunner(label: "com.focuslock.script")
+    /// The website lock gets its own queue, so a slow or hung Spotify script can't delay tab checks
+    static let site = ScriptRunner(label: "com.focuslock.script.site")
+    private let queue: DispatchQueue
 
-    func run(_ script: String, completion: @escaping (String) -> Void) {
+    init(label: String) {
+        queue = DispatchQueue(label: label)
+    }
+
+    /// Runs the script and calls `completion` on the main queue with its trimmed output, or nil if
+    /// osascript failed, errored or took longer than 3 s. Callers must not treat nil as an empty result.
+    func run(_ script: String, completion: @escaping (String?) -> Void) {
         queue.async {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
             proc.arguments = ["-e", script]
             let out = Pipe()
-            let err = Pipe()
             proc.standardOutput = out
-            proc.standardError = err
+            proc.standardError = FileHandle.nullDevice
+            // Read while it runs: a big result (a browser with many tabs) fills the pipe's buffer,
+            // and osascript would block on it until the timeout killed it
+            var data = Data()
+            let reader = DispatchGroup()
+            reader.enter()
             do {
                 try proc.run()
             } catch {
-                DispatchQueue.main.async { completion("") }
+                DispatchQueue.main.async { completion(nil) }
                 return
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                data = out.fileHandleForReading.readDataToEndOfFile()
+                reader.leave()
             }
             let deadline = Date().addingTimeInterval(3)
             while proc.isRunning && Date() < deadline {
-                usleep(20_000)
+                usleep(10_000)
             }
             if proc.isRunning {
                 proc.terminate()
                 proc.waitUntilExit()
-                DispatchQueue.main.async { completion("") }
+                _ = reader.wait(timeout: .now() + 1)
+                DispatchQueue.main.async { completion(nil) }
                 return
             }
-            let data = out.fileHandleForReading.readDataToEndOfFile()
+            _ = reader.wait(timeout: .now() + 1)
+            guard proc.terminationStatus == 0 else {
+                DispatchQueue.main.async { completion(nil) }
+                return
+            }
             let str = String(data: data, encoding: .utf8) ?? ""
             let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
             DispatchQueue.main.async { completion(trimmed) }
@@ -294,7 +315,7 @@ final class TextWatcher {
                 return
             }
 
-            let sql = "SELECT ROWID, text, attributedBody FROM message WHERE ROWID > ? ORDER BY ROWID LIMIT 500"
+            let sql = "SELECT ROWID, text, attributedBody, is_from_me FROM message WHERE ROWID > ? ORDER BY ROWID LIMIT 500"
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
                 sqlite3_finalize(stmt)
@@ -309,6 +330,9 @@ final class TextWatcher {
             while sqlite3_step(stmt) == SQLITE_ROW {
                 let rowID = sqlite3_column_int64(stmt, 0)
                 if rowID > maxSeen { maxSeen = rowID }
+                // Only messages someone else sent count: a message you send (from this Mac or a
+                // synced iPhone) containing the code must not unlock
+                if sqlite3_column_int64(stmt, 3) != 0 { continue }
 
                 var text: String?
                 if let cstr = sqlite3_column_text(stmt, 1) {
@@ -733,9 +757,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     var fullScreenExitInProgress = false
     var fullScreenExitGeneration = 0
     var fullScreenRetried = false
+    /// Apps whose full-screen windows are still being taken out of full screen; hidden once done
+    var fullScreenPendingPIDs: Set<pid_t> = []
     var needsWindowMenu: Set<pid_t> = []
     var exitMethodByPID: [pid_t: String] = [:]
     var termSource: DispatchSourceSignal?
+    var nowPlayingInFlight = false
+    var lastEnforceLog = ""
 
     // Battery
     var batteryImageViews: [NSImageView] = []
@@ -1512,7 +1540,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     /// Takes other full-screen windows out of full screen where macOS allows it, so there are fewer
     /// Spaces to swipe to. First a direct pass sets each window through Accessibility (works across
     /// Spaces); then, for any window still full screen, jump to its Space and exit it there.
-    /// In website mode the browser's own extra full-screen windows go too, since they may show other sites.
     func startFullScreenExit(_ li: LockIn) {
         guard FullScreenControl.isTrusted else {
             flLog("fullscreen: not trusted")
@@ -1522,13 +1549,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         let allowedPIDs = Set(NSWorkspace.shared.runningApplications
             .filter { li.allowsApp($0.bundleIdentifier) }.map(\.processIdentifier))
         let targets = Array(FullScreenControl.fullScreenWindows()
-            .filter { w in
-                guard w.pid != me else { return false }
-                guard allowedPIDs.contains(w.pid) else { return true }
-                // Keep an allowed app's window in full screen unless its sites are restricted
-                let bid = NSRunningApplication(processIdentifier: w.pid)?.bundleIdentifier ?? ""
-                return li.restrictsSites(bid)
-            }
+            // Allowed apps keep their full-screen windows, browsers in website mode included: the
+            // website check runs on whichever browser window is in front, so a full-screen browser
+            // window on another Space is still held to the allowed sites. Taking those out of full
+            // screen (and putting them back at every break) made the screen jump between Spaces.
+            .filter { w in w.pid != me && !allowedPIDs.contains(w.pid) }
             .prefix(12))
         flLog("fullscreen windows: " + targets.map {
             "\(NSRunningApplication(processIdentifier: $0.pid)?.bundleIdentifier ?? String($0.pid))#\($0.windowID)"
@@ -1537,16 +1562,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
         // Hide everything that has no full-screen window right away, so only those take time
         let fullScreenPIDs = Set(targets.map(\.pid))
-        for app in NSWorkspace.shared.runningApplications
-        where app.activationPolicy == .regular && app.processIdentifier != me
-            && !allowedPIDs.contains(app.processIdentifier) && !fullScreenPIDs.contains(app.processIdentifier) {
-            app.hide()
-            if let id = app.bundleIdentifier, !hiddenByLockIn.contains(id) {
-                hiddenByLockIn.insert(id)
-            }
-        }
-        try? hiddenByLockIn.sorted().joined(separator: "\n")
-            .write(to: hiddenAppsFile, atomically: true, encoding: .utf8)
+        fullScreenPendingPIDs = fullScreenPIDs
+        hideDisallowedApps(li, running: NSWorkspace.shared.runningApplications, except: fullScreenPIDs)
 
         fullScreenExitInProgress = true
         fullScreenExitGeneration += 1
@@ -1608,6 +1625,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                     flLog("fullscreen: element found for \(els.count)/\(targets.count), direct exit \(direct.count), still full screen \(leftover.count)")
                     for w in exited { self.recordFullScreened(w) }
                     guard self.inLockIn, gen == self.fullScreenExitGeneration else { return }
+                    // Apps whose windows all left full screen in the direct pass: hide them now instead
+                    // of after the slower one-by-one pass below
+                    self.fullScreenPendingPIDs = Set(leftover.map(\.pid))
+                    self.hideDisallowedApps(li, running: NSWorkspace.shared.runningApplications,
+                                            except: self.fullScreenPendingPIDs)
                     // Windows still full screen: jump to each one's Space and exit it there
                     self.visitFullScreenWindows(0, wins: leftover, elements: els, li: li, gen: gen)
                 }
@@ -1666,6 +1688,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             return
         }
         let w = wins[index]
+        // Apps with no window left to visit can be hidden straight away
+        let remaining = Set(wins[index...].map(\.pid))
+        if remaining != fullScreenPendingPIDs {
+            fullScreenPendingPIDs = remaining
+            hideDisallowedApps(li, running: NSWorkspace.shared.runningApplications, except: remaining)
+        }
         guard let app = NSRunningApplication(processIdentifier: w.pid), !app.isTerminated else {
             visitFullScreenWindows(index + 1, wins: wins, elements: elements, li: li, gen: gen)
             return
@@ -1933,10 +1961,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         mainWindow?.makeKeyAndOrderFront(nil)
     }
 
-    func enforceLockIn(_ li: LockIn) {
-        if fullScreenExitInProgress { flLog("enforce skipped: fullscreen exit running"); return }
+    /// Hides every regular app that isn't allowed (and isn't in `except`), plus anything still
+    /// showing a window. Saves the list once at the end so the apps come back later.
+    func hideDisallowedApps(_ li: LockIn, running: [NSRunningApplication], except: Set<pid_t> = []) {
         let me = ProcessInfo.processInfo.processIdentifier
+        // An app can report itself hidden while a window still shows (seen with Preview right after
+        // leaving full screen), so anything with a visible window gets hidden again too.
+        let onScreenPIDs = Set((CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                          kCGNullWindowID) as? [[String: Any]] ?? [])
+            .filter { ($0[kCGWindowLayer as String] as? Int) == 0 }
+            .compactMap { $0[kCGWindowOwnerPID as String] as? pid_t })
+        var changed = false
+        for app in running {
+            if app.activationPolicy == .regular,
+               app.processIdentifier != me,
+               !except.contains(app.processIdentifier),
+               !li.allowsApp(app.bundleIdentifier),
+               !app.isHidden || onScreenPIDs.contains(app.processIdentifier) {
+                let ok = app.hide()
+                if let id = app.bundleIdentifier, !hiddenByLockIn.contains(id) {
+                    hiddenByLockIn.insert(id)
+                    changed = true
+                    flLog("hide \(id) -> \(ok)")
+                }
+            }
+        }
+        if changed {
+            try? hiddenByLockIn.sorted().joined(separator: "\n")
+                .write(to: hiddenAppsFile, atomically: true, encoding: .utf8)
+        }
+    }
+
+    func enforceLockIn(_ li: LockIn) {
         let running = NSWorkspace.shared.runningApplications
+        if fullScreenExitInProgress {
+            // Leave the apps still being taken out of full screen alone (and don't change the front
+            // app mid-switch), but keep everything else hidden, including apps opened meanwhile
+            hideDisallowedApps(li, running: running, except: fullScreenPendingPIDs)
+            return
+        }
+        let me = ProcessInfo.processInfo.processIdentifier
         let allowedApps = running.filter {
             li.allowsApp($0.bundleIdentifier) && !$0.isTerminated
         }
@@ -1945,32 +2009,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
            li.allowsApp(front) {
             lastAllowedApp = front
         }
-        // An app can report itself hidden while a window still shows (seen with Preview right after
-        // leaving full screen), so anything with a visible window gets hidden again too.
-        let onScreenPIDs = Set((CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                          kCGNullWindowID) as? [[String: Any]] ?? [])
-            .filter { ($0[kCGWindowLayer as String] as? Int) == 0 }
-            .compactMap { $0[kCGWindowOwnerPID as String] as? pid_t })
-        for app in running {
-            if app.activationPolicy == .regular,
-               app.processIdentifier != me,
-               !li.allowsApp(app.bundleIdentifier),
-               !app.isHidden || onScreenPIDs.contains(app.processIdentifier) {
-                let ok = app.hide()
-                flLog("hide \(app.bundleIdentifier ?? "?") -> \(ok)")
-                if let id = app.bundleIdentifier, !hiddenByLockIn.contains(id) {
-                    hiddenByLockIn.insert(id)
-                    try? hiddenByLockIn.sorted().joined(separator: "\n")
-                        .write(to: hiddenAppsFile, atomically: true, encoding: .utf8)
-                }
-            }
-        }
+        hideDisallowedApps(li, running: running)
         for app in allowedApps where app.isHidden {
             app.unhide()
         }
         let front = NSWorkspace.shared.frontmostApplication
         let frontIsAllowed = li.allowsApp(front?.bundleIdentifier)
-        if !frontIsAllowed { flLog("front=\(front?.bundleIdentifier ?? "-") allowedRunning=\(allowed != nil)") }
+        // Logged on change only; this runs every second
+        let state = frontIsAllowed ? "" : "front=\(front?.bundleIdentifier ?? "-") allowedRunning=\(allowed != nil)"
+        if state != lastEnforceLog {
+            if !state.isEmpty { flLog(state) }
+            lastEnforceLog = state
+        }
         let frontIsMe = front?.processIdentifier == me
         // Menu bar apps aren't .regular, so the loop above skips them. Hide one when it takes the
         // front; Apple's own background UI (password prompts, Control Center, Force Quit) stays usable.
@@ -2028,6 +2078,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         let domains = li.domains
         siteCheckInFlight = true
         let bid = browser.bundleID
+        // Cheap check first (runs every 0.4 s while the browser is in front): only the front
+        // window's visible tab. Listing every tab of every window each time made big browser
+        // sessions lag, so that only happens when the visible tab isn't allowed.
+        let quickScript = """
+        if application id "\(bid)" is running then
+          tell application id "\(bid)"
+            if (count of windows) is 0 then return "OK"
+            try
+              return "OK" & linefeed & (URL of \(browser.tabProperty) of window 1)
+            end try
+            return "OK" & linefeed & "-"
+          end tell
+        end if
+        return "OK"
+        """
+        ScriptRunner.site.run(quickScript) { [weak self] result in
+            guard let self = self else { return }
+            guard self.inLockIn, self.lockIn?.domains == domains,
+                  let result = result, result.hasPrefix("OK") else {
+                // The script failed or timed out: try again next tick rather than act on no data
+                self.siteCheckInFlight = false
+                return
+            }
+            let url = result.split(whereSeparator: \.isNewline).dropFirst().first.map(String.init)
+            if let url = url, li.allows(urlString: url) {
+                self.siteCheckInFlight = false
+                return
+            }
+            self.checkAllTabs(li, browser)
+        }
+    }
+
+    /// Lists every tab, then switches to an allowed one or opens one (see checkSite).
+    private func checkAllTabs(_ li: LockIn, _ browser: SupportedBrowser) {
+        let domains = li.domains
+        let bid = browser.bundleID
         let isSafari = browser.tabProperty == "current tab"
         let visibleIndexExpr = isSafari
             ? "index of current tab of w"
@@ -2035,7 +2121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         let script = """
         if application id "\(bid)" is running then
           tell application id "\(bid)"
-            set out to ""
+            set out to "OK" & linefeed
             set i to 0
             repeat with w in windows
               set i to i + 1
@@ -2052,10 +2138,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             return out
           end tell
         end if
+        return "OK"
         """
-        ScriptRunner.shared.run(script) { [weak self] result in
+        ScriptRunner.site.run(script) { [weak self] output in
             guard let self = self else { return }
             guard self.inLockIn, self.lockIn?.domains == domains else {
+                self.siteCheckInFlight = false
+                return
+            }
+            // A failed or timed-out script says nothing about the tabs. Acting on it as "no allowed
+            // tab" opened a new tab on the allowed site every few seconds.
+            guard let result = output, result.hasPrefix("OK") else {
+                flLog("site: tab list failed")
                 self.siteCheckInFlight = false
                 return
             }
@@ -2107,7 +2201,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                     """
                 }
                 flLog("site: switched to window \(target.window) tab \(target.tab)")
-                ScriptRunner.shared.run(switchScript) { [weak self] _ in
+                ScriptRunner.site.run(switchScript) { [weak self] _ in
                     self?.siteCheckInFlight = false
                 }
                 return
@@ -2144,7 +2238,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 """
             }
             flLog("site: opened new tab")
-            ScriptRunner.shared.run(openScript) { [weak self] _ in
+            ScriptRunner.site.run(openScript) { [weak self] _ in
                 self?.siteCheckInFlight = false
             }
         }
@@ -2383,7 +2477,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
           return "NOTRUNNING"
         end if
         """
-        ScriptRunner.shared.run(script) { result in
+        // Skip a poll while the last one is still running (a slow Spotify would pile them up)
+        guard !nowPlayingInFlight else { return }
+        nowPlayingInFlight = true
+        ScriptRunner.shared.run(script) { raw in
+            self.nowPlayingInFlight = false
+            let result = raw ?? ""
             if result == "NOTRUNNING" {
                 self.sessionPanel?.updateTrack(text: "Spotify isn't open", playing: false, spotifyRunning: false)
             } else if result == "STOPPED" || result.isEmpty {
