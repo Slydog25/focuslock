@@ -803,15 +803,37 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
             evidence: "Weak: DeskTime user data, 2014, not peer reviewed")
     ]
 
-    private static let sourceLinks: [(title: String, url: String)] = [
-        ("Biwer 2023", "https://pubmed.ncbi.nlm.nih.gov/36859717/"),
-        ("Albulescu 2022", "https://pmc.ncbi.nlm.nih.gov/articles/PMC9432722/"),
-        ("Smits 2025", "https://pmc.ncbi.nlm.nih.gov/articles/PMC12292963/"),
-        ("DeskTime", "https://desktime.com/blog/52-17")
+    private struct ResearchSource {
+        let title: String
+        let summary: String
+        let url: String
+    }
+
+    private static let researchSources: [ResearchSource] = [
+        ResearchSource(
+            title: "Biwer et al., 2023",
+            summary: "Students studied with fixed breaks (24 min work / 6 min break, or 12 / 3) or took breaks whenever they wanted. Fixed breaks meant less fatigue and distraction and more concentration and motivation, and the same work got done in less time.",
+            url: "https://pubmed.ncbi.nlm.nih.gov/36859717/"),
+        ResearchSource(
+            title: "Smits, Wenzel & de Bruin, 2025",
+            summary: "Compared self-chosen, Pomodoro and Flowtime breaks. With Pomodoro breaks, fatigue rose and motivation fell faster than with self-chosen ones, but productivity and amount of work finished were the same.",
+            url: "https://pmc.ncbi.nlm.nih.gov/articles/PMC12292963/"),
+        ResearchSource(
+            title: "Albulescu et al., 2022",
+            summary: "Review of 22 studies (2,335 people) on breaks of 10 minutes or less. Breaks gave a small boost in energy and a small drop in fatigue. They didn't improve performance overall, only on less demanding tasks, and longer breaks were linked to bigger gains.",
+            url: "https://pmc.ncbi.nlm.nih.gov/articles/PMC9432722/"),
+        ResearchSource(
+            title: "DeskTime, 2014",
+            summary: "A time-tracking company found its most productive 10% of users averaged 52 minutes of work and 17 minutes of break. It's an average from their own data, not an experiment, and their 2021 repeat found 112 / 26.",
+            url: "https://desktime.com/blog/52-17")
     ]
+
+    private var suggestionsListView: NSView?
+    private var researchView: NSView?
 
     @objc private func showSuggestions() {
         if let existing = suggestionsWindow {
+            showSuggestionsPage(suggestionsListView)
             existing.makeKeyAndOrderFront(nil)
             return
         }
@@ -822,13 +844,90 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         w.title = "Pomodoro Suggestions"
         w.isReleasedWhenClosed = false
         w.appearance = NSAppearance(named: .darkAqua)
+        suggestionsWindow = w
 
+        // Page 1: the presets
+        let list = makePage { stack in
+            let headline = NSTextField(labelWithString: "Suggested settings")
+            headline.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+            stack.addArrangedSubview(headline)
+            for (index, preset) in Self.pomodoroPresets.enumerated() {
+                stack.addArrangedSubview(makePresetCard(preset, tag: index))
+            }
+            let note = NSTextField(wrappingLabelWithString:
+                "No study has found one best ratio. These are the setups with the most support.")
+            note.font = NSFont.systemFont(ofSize: 12)
+            note.textColor = .secondaryLabelColor
+            note.preferredMaxLayoutWidth = 480
+            stack.addArrangedSubview(note)
+            stack.addArrangedSubview(makeBottomBar(
+                back: #selector(closeSuggestions),
+                trailingTitle: "See research", trailingAction: #selector(showResearch)))
+        }
+        suggestionsListView = list
+
+        // Page 2: the research behind them
+        researchView = makePage { stack in
+            let headline = NSTextField(labelWithString: "What the research says")
+            headline.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+            stack.addArrangedSubview(headline)
+            for (index, source) in Self.researchSources.enumerated() {
+                let titleRow = NSStackView()
+                titleRow.orientation = .horizontal
+                titleRow.alignment = .firstBaseline
+                titleRow.spacing = 8
+                let title = NSTextField(labelWithString: source.title)
+                title.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+                titleRow.addArrangedSubview(title)
+                let link = NSButton(title: "Read", target: self, action: #selector(openSource(_:)))
+                link.isBordered = false
+                link.font = NSFont.systemFont(ofSize: 12)
+                link.contentTintColor = .linkColor
+                link.tag = index
+                titleRow.addArrangedSubview(link)
+                stack.addArrangedSubview(titleRow)
+
+                let body = NSTextField(wrappingLabelWithString: source.summary)
+                body.font = NSFont.systemFont(ofSize: 12)
+                body.textColor = .secondaryLabelColor
+                body.preferredMaxLayoutWidth = 480
+                stack.addArrangedSubview(body)
+                stack.setCustomSpacing(16, after: body)
+            }
+            let bottom = NSTextField(wrappingLabelWithString:
+                "Bottom line: plan your breaks in advance rather than waiting until you feel tired. Past that, the exact numbers matter less than finding a rhythm you can keep. If a setup feels draining, try longer blocks.")
+            bottom.font = NSFont.systemFont(ofSize: 12)
+            bottom.preferredMaxLayoutWidth = 480
+            stack.addArrangedSubview(bottom)
+            stack.addArrangedSubview(makeBottomBar(
+                back: #selector(showSuggestionsList), trailingTitle: nil, trailingAction: nil))
+        }
+
+        showSuggestionsPage(list)
+
+        // Position to the right of the launcher if it fits, else centered.
+        if let screen = window.screen ?? NSScreen.main {
+            let visible = screen.visibleFrame
+            let launcher = window.frame
+            let x = launcher.maxX + 12
+            if x + w.frame.width <= visible.maxX {
+                w.setFrameOrigin(NSPoint(x: x, y: max(visible.minY, launcher.maxY - w.frame.height)))
+            } else {
+                w.center()
+            }
+        } else {
+            w.center()
+        }
+        w.makeKeyAndOrderFront(nil)
+    }
+
+    /// A page: a padded vertical stack filled by `build`.
+    private func makePage(_ build: (NSStackView) -> Void) -> NSView {
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 12
         stack.translatesAutoresizingMaskIntoConstraints = false
-
         let content = NSView()
         content.addSubview(stack)
         NSLayoutConstraint.activate([
@@ -837,69 +936,51 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
             stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
             stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20)
         ])
-        w.contentView = content
+        build(stack)
+        return content
+    }
 
-        let headline = NSTextField(labelWithString: "Suggested settings")
-        headline.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
-        stack.addArrangedSubview(headline)
-
-        for (index, preset) in Self.pomodoroPresets.enumerated() {
-            stack.addArrangedSubview(makePresetCard(preset, tag: index))
+    /// Bottom row: Back on the left, an optional button on the right.
+    private func makeBottomBar(back: Selector, trailingTitle: String?, trailingAction: Selector?) -> NSView {
+        let backButton = NSButton(title: "Back", target: self, action: back)
+        backButton.bezelStyle = .rounded
+        backButton.image = NSImage(systemSymbolName: "chevron.left", accessibilityDescription: nil)
+        backButton.imagePosition = .imageLeading
+        backButton.keyEquivalent = "\u{1b}"   // Esc
+        var views: [NSView] = [backButton]
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        views.append(spacer)
+        if let title = trailingTitle, let action = trailingAction {
+            let b = NSButton(title: title, target: self, action: action)
+            b.bezelStyle = .rounded
+            views.append(b)
         }
+        let row = NSStackView(views: views)
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.widthAnchor.constraint(equalToConstant: 480).isActive = true
+        return row
+    }
 
-        let researchTitle = NSTextField(labelWithString: "What the research says")
-        researchTitle.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-        stack.addArrangedSubview(researchTitle)
+    /// Swap the suggestions window's page, keeping its top edge where it is.
+    private func showSuggestionsPage(_ page: NSView?) {
+        guard let w = suggestionsWindow, let page = page, w.contentView !== page else { return }
+        let top = w.frame.maxY
+        w.contentView = page
+        page.layoutSubtreeIfNeeded()
+        let size = NSSize(width: 520, height: page.fittingSize.height)
+        w.setContentSize(size)
+        if w.isVisible { w.setFrameTopLeftPoint(NSPoint(x: w.frame.minX, y: top)) }
+    }
 
-        let researchBody = NSTextField(wrappingLabelWithString:
-            "No study has found one best ratio. The clearest finding is that planning breaks in advance beats waiting until you feel tired. Results aren't unanimous: a 2025 study found fixed short breaks made fatigue rise faster than self-chosen ones, with no difference in how much got done. If a setup feels draining, try longer blocks.")
-        researchBody.font = NSFont.systemFont(ofSize: 12)
-        researchBody.textColor = .secondaryLabelColor
-        researchBody.preferredMaxLayoutWidth = 480
-        stack.addArrangedSubview(researchBody)
+    @objc private func showResearch() { showSuggestionsPage(researchView) }
+    @objc private func showSuggestionsList() { showSuggestionsPage(suggestionsListView) }
 
-        let sourcesRow = NSStackView()
-        sourcesRow.orientation = .horizontal
-        sourcesRow.alignment = .centerY
-        sourcesRow.spacing = 10
-
-        let sourcesLabel = NSTextField(labelWithString: "Sources:")
-        sourcesLabel.font = NSFont.systemFont(ofSize: 11)
-        sourcesLabel.textColor = .secondaryLabelColor
-        sourcesRow.addArrangedSubview(sourcesLabel)
-
-        for (index, source) in Self.sourceLinks.enumerated() {
-            let b = NSButton(title: source.title, target: self, action: #selector(openSource(_:)))
-            b.isBordered = false
-            b.font = NSFont.systemFont(ofSize: 11)
-            b.contentTintColor = .linkColor
-            b.tag = index
-            sourcesRow.addArrangedSubview(b)
-        }
-        stack.addArrangedSubview(sourcesRow)
-
-        content.layoutSubtreeIfNeeded()
-        let fitting = content.fittingSize
-        w.setContentSize(NSSize(width: 520, height: fitting.height))
-
-        // Position to the right of the launcher if it fits, else centered.
-        if let screen = window.screen ?? NSScreen.main {
-            let visible = screen.visibleFrame
-            let launcher = window.frame
-            let gap: CGFloat = 12
-            let x = launcher.maxX + gap
-            if x + w.frame.width <= visible.maxX {
-                let y = launcher.maxY - w.frame.height
-                w.setFrameOrigin(NSPoint(x: x, y: max(visible.minY, y)))
-            } else {
-                w.center()
-            }
-        } else {
-            w.center()
-        }
-
-        suggestionsWindow = w
-        w.makeKeyAndOrderFront(nil)
+    @objc private func closeSuggestions() {
+        suggestionsWindow?.close()
+        window.makeKeyAndOrderFront(nil)
     }
 
     private func makePresetCard(_ preset: PomodoroPreset, tag: Int) -> NSView {
@@ -985,8 +1066,8 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     @objc private func openSource(_ sender: NSButton) {
         let index = sender.tag
-        guard index >= 0 && index < Self.sourceLinks.count,
-              let url = URL(string: Self.sourceLinks[index].url) else { return }
+        guard index >= 0 && index < Self.researchSources.count,
+              let url = URL(string: Self.researchSources[index].url) else { return }
         NSWorkspace.shared.open(url)
     }
 
