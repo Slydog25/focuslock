@@ -76,6 +76,20 @@ You need the Xcode command line tools.
 - `./package.sh` makes `dist/FocusLock.dmg`.
 - `tools/make_icns.sh` builds the icon.
 
+The version shown in the app comes from the latest `v*` git tag, and the build number from the commit count.
+
+## Releasing
+
+Push a version tag, for example `git tag v1.1 && git push origin v1.1`. The Release workflow builds the DMG on a Mac runner, signs it with the Developer ID certificate, notarizes and staples it, and attaches it to a GitHub release for that tag. It needs these repository secrets (Settings > Secrets and variables > Actions):
+
+- `MACOS_CERTIFICATE_P12`: your "Developer ID Application" certificate and private key, exported from Keychain Access as .p12 and base64 encoded (`base64 -i cert.p12 | pbcopy`).
+- `MACOS_CERTIFICATE_PASSWORD`: the password you set when exporting the .p12.
+- `APPLE_ID`: the Apple ID email of your developer account.
+- `APPLE_TEAM_ID`: your 10 character Team ID (developer.apple.com > Account > Membership).
+- `APPLE_APP_PASSWORD`: an app-specific password from appleid.apple.com.
+
+Without the certificate secrets the workflow still publishes an unsigned DMG. To sign and notarize locally instead, see the comments at the top of `package.sh`.
+
 ## Uninstall
 
 When no lock is running, run these in Terminal, then delete FocusLock from Applications:
