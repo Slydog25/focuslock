@@ -87,6 +87,10 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var untilRelativeLabel: NSTextField!
     private var untilTimer: Timer?
 
+    // Update banner (shown when GitHub has a newer release)
+    private var mainStack: NSStackView!
+    private var updateBanner: NSView?
+
     // Start
     private var startButton: NSButton!
     private var startCaption: NSTextField!
@@ -109,6 +113,8 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        // A lock holds the code in the keychain while it runs; get it back if that lock is over
+        if !CodeCustody.sessionActive { CodeCustody.restore() }
         // First run: make an emergency code so there's always a way out
         var generatedFirstCode = false
         if !FileManager.default.fileExists(atPath: hashFile.path) && readSavedCode() == nil {
@@ -127,6 +133,10 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
             Task { @MainActor in
                 self?.refreshStart()
             }
+        }
+
+        UpdateChecker.checkIfDue { info in
+            Task { @MainActor in LauncherController.shared?.showUpdateBanner(info) }
         }
 
         // First launch: walk through the tutorial once
@@ -193,6 +203,12 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         appMenu.addItem(withTitle: "About FocusLock",
                         action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
                         keyEquivalent: "")
+        appMenu.addItem(withTitle: "Check for Updates…", action: #selector(checkForUpdates(_:)),
+                        keyEquivalent: "").target = self
+        let auto = appMenu.addItem(withTitle: "Check for Updates Automatically",
+                                   action: #selector(toggleAutomaticUpdates(_:)), keyEquivalent: "")
+        auto.target = self
+        auto.state = UpdateChecker.automatic ? .on : .off
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit FocusLock",
                         action: #selector(NSApplication.terminate(_:)),
@@ -221,6 +237,81 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         TutorialController.shared.show()
     }
 
+    // MARK: - Updates
+
+    @objc func toggleAutomaticUpdates(_ sender: NSMenuItem) {
+        UpdateChecker.automatic.toggle()
+        sender.state = UpdateChecker.automatic ? .on : .off
+    }
+
+    @objc func checkForUpdates(_ sender: Any?) {
+        UpdateChecker.check { outcome in
+            Task { @MainActor in LauncherController.shared?.showUpdateResult(outcome) }
+        }
+    }
+
+    private func showUpdateResult(_ outcome: UpdateChecker.Outcome) {
+        let alert = NSAlert()
+        switch outcome {
+        case .available(let info):
+            alert.messageText = "FocusLock \(info.version) is available"
+            alert.informativeText = "You have \(UpdateChecker.currentVersion). Download the new version from GitHub, then drag it into Applications to replace this one."
+            alert.addButton(withTitle: "Download")
+            alert.addButton(withTitle: "Later")
+            if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(info.url) }
+            return
+        case .upToDate:
+            alert.messageText = "FocusLock is up to date"
+            alert.informativeText = "You have the latest version, \(UpdateChecker.currentVersion)."
+        case .failed(let reason):
+            alert.alertStyle = .warning
+            alert.messageText = "Couldn't check for updates"
+            alert.informativeText = reason
+        }
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+
+    private func showUpdateBanner(_ info: ReleaseInfo) {
+        guard updateBanner == nil, let stack = mainStack else { return }
+        let text = NSTextField(labelWithString: "FocusLock \(info.version) is available.")
+        text.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        let download = NSButton(title: "Download", target: nil, action: nil)
+        download.bezelStyle = .rounded
+        download.controlSize = .small
+        let skip = NSButton(title: "Skip This Version", target: nil, action: nil)
+        skip.bezelStyle = .rounded
+        skip.controlSize = .small
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        let row = NSStackView(views: [text, spacer, skip, download])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        let banner = card(row)
+        let downloadHandler = ButtonHandler(action: { NSWorkspace.shared.open(info.url) })
+        download.target = downloadHandler
+        download.action = #selector(ButtonHandler.fire)
+        objc_setAssociatedObject(download, "handler", downloadHandler, .OBJC_ASSOCIATION_RETAIN)
+        let skipHandler = ButtonHandler(action: { [weak self] in
+            UpdateChecker.skippedVersion = info.version
+            Task { @MainActor in self?.hideUpdateBanner() }
+        })
+        skip.target = skipHandler
+        skip.action = #selector(ButtonHandler.fire)
+        objc_setAssociatedObject(skip, "handler", skipHandler, .OBJC_ASSOCIATION_RETAIN)
+        stack.insertArrangedSubview(banner, at: 0)
+        fullWidth(banner, in: stack)
+        updateBanner = banner
+        resizeWindowToFit()
+    }
+
+    private func hideUpdateBanner() {
+        updateBanner?.removeFromSuperview()
+        updateBanner = nil
+        resizeWindowToFit()
+    }
+
     // MARK: - Window
 
     private func buildWindow() {
@@ -237,6 +328,7 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         stack.alignment = .leading
         stack.spacing = 18
         stack.translatesAutoresizingMaskIntoConstraints = false
+        mainStack = stack
 
         let content = NSView()
         content.addSubview(stack)
@@ -1101,7 +1193,11 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
     private func refreshCodeDisplay() {
         textUnlockLabel?.stringValue = FileManager.default.fileExists(atPath: textPhraseFile.path)
             ? "Text unlock: on" : "Text unlock: off"
-        if let code = readSavedCode() {
+        if CodeCustody.sessionActive {
+            codeLabel.stringValue = "Hidden while a lock is running"
+            codeLabel.textColor = .secondaryLabelColor
+            copyButton.isEnabled = false
+        } else if let code = readSavedCode() {
             codeLabel.stringValue = formatCode(code)
             codeLabel.textColor = .labelColor
             copyButton.isEnabled = true
@@ -1139,7 +1235,7 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     @objc private func copyCode() {
-        guard let code = readSavedCode() else { return }
+        guard !CodeCustody.sessionActive, let code = readSavedCode() else { return }
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(code, forType: .string)
