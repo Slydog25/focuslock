@@ -1,11 +1,14 @@
 # Build, sign, notarize and publish FocusLock.dmg when a version tag (v1.2.3) is pushed.
 # Run it by hand from the Actions tab to build a DMG as a workflow artifact without releasing.
+# Pull requests that touch packaging get an unsigned test build.
 name: Release
 
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
+  pull_request:
+    paths: ['build.sh', 'package.sh', 'src/Info.plist', 'src/FocusLock.entitlements', '.github/workflows/release.yml']
 
 permissions:
   contents: write
@@ -25,6 +28,7 @@ jobs:
 
       - name: Import Developer ID certificate
         id: cert
+        if: github.event_name != 'pull_request'
         env:
           CERT_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
           CERT_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
