@@ -8,11 +8,27 @@ let lockInFile = supportDir.appendingPathComponent("lockin")
 let hiddenAppsFile = supportDir.appendingPathComponent("hiddenapps")
 let debugLogFile = supportDir.appendingPathComponent("debug.log")
 
+private let flLogFormatter = ISO8601DateFormatter()   // thread-safe; creating one per line is slow
+private let flLogLock = NSLock()
+/// debug.log is rotated to debug.log.1 past this size, so it can't grow without limit
+let flLogMaxBytes: UInt64 = 1_000_000
+
 /// Appends a timestamped line to debug.log in the support folder (for diagnosing lock-in problems).
+/// Safe to call from any thread.
 func flLog(_ message: String) {
-    let line = "\(ISO8601DateFormatter().string(from: Date())) \(message)\n"
+    let line = "\(flLogFormatter.string(from: Date())) \(message)\n"
+    flLogLock.lock()
+    defer { flLogLock.unlock() }
     if let handle = try? FileHandle(forWritingTo: debugLogFile) {
-        handle.seekToEndOfFile()
+        let size = handle.seekToEndOfFile()
+        if size + UInt64(line.utf8.count) > flLogMaxBytes {
+            try? handle.close()
+            let old = supportDir.appendingPathComponent("debug.log.1")
+            try? FileManager.default.removeItem(at: old)
+            try? FileManager.default.moveItem(at: debugLogFile, to: old)
+            try? line.write(to: debugLogFile, atomically: true, encoding: .utf8)
+            return
+        }
         handle.write(Data(line.utf8))
         try? handle.close()
     } else {
@@ -55,6 +71,18 @@ struct LockIn {
         return apps.contains(bundleID)
     }
 
+    /// Apps that can open web pages, from Launch Services. Looked up once per process.
+    static let webBrowserIDs: Set<String> = {
+        guard let url = URL(string: "https://example.com") else { return [] }
+        return Set(NSWorkspace.shared.urlsForApplications(toOpen: url)
+            .compactMap { Bundle(url: $0)?.bundleIdentifier })
+    }()
+
+    /// A web browser whose tabs FocusLock can't read or switch.
+    static func isUnsupportedBrowser(_ bundleID: String) -> Bool {
+        SupportedBrowser.find(bundleID) == nil && webBrowserIDs.contains(bundleID)
+    }
+
     func restrictsSites(_ bundleID: String) -> Bool {
         !domains.isEmpty && apps.contains(bundleID) && SupportedBrowser.find(bundleID) != nil
     }
@@ -89,6 +117,12 @@ struct LockIn {
             if lines.count > 1, let d = normaliseDomain(lines[1]), !domains.contains(d) {
                 domains.append(d)
             }
+        }
+        // With websites set, a browser FocusLock can't read tabs from (e.g. Firefox) would be a way
+        // around the website lock, so it isn't allowed even if it was listed
+        if !domains.isEmpty {
+            let usable = apps.filter { !isUnsupportedBrowser($0) }
+            if !usable.isEmpty { apps = usable }
         }
         guard !apps.isEmpty else { return nil }
         return LockIn(apps: apps, domains: domains)

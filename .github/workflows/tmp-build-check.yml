@@ -1,0 +1,10 @@
+name: Temporary build check
+on: [push]
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./build.sh 2>&1 | tee build.log
+      - run: grep -n "warning:" build.log | grep -v "deprecated" | head -50 || true

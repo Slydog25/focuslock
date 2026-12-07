@@ -1888,7 +1888,10 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
         if !domains.isEmpty {
             guard let browserID = selectedBrowserBundleID else { return nil }
-            if !listed.contains(browserID) {
+            // A supported browser already picked as an app (e.g. Chrome) is the one the websites are
+            // for; adding the menu's browser too (Safari by default) would allow a second browser
+            let listedBrowser = listed.contains { SupportedBrowser.find($0) != nil }
+            if !listedBrowser && !listed.contains(browserID) {
                 args.append("--app")
                 args.append(browserID)
             }
