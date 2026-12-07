@@ -1,0 +1,16 @@
+# input<TAB>expected normalised phrase. Escapes: \t \n \r \\ \uXXXX
+Open Sesame	open sesame
+  open   sesame  	open sesame
+open\tsesame\nnow	open sesame now
+open\r\nsesame	open sesame
+open sesame	open sesame
+open  sesame	open sesame
+open sesame　now	open sesame now
+it’s time	it's time
+‘quoted’	'quoted'
+“Double”	"double"
+MiXeD CaSe 123	mixed case 123
+Café CRÈME	café crème
+	
+   	
+a\\b	a\\b

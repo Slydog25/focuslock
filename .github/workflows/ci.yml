@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tool versions
+        run: |
+          sw_vers
+          swiftc --version
+          zsh --version
+
+      - name: Build app (universal, ad-hoc signed)
+        run: ./build.sh
+
+      - name: Check the built app
+        run: |
+          lipo -archs build/FocusLock.app/Contents/MacOS/FocusLock
+          lipo -archs build/FocusLock.app/Contents/MacOS/FocusLock | grep -q arm64
+          lipo -archs build/FocusLock.app/Contents/MacOS/FocusLock | grep -q x86_64
+          codesign --verify --strict build/FocusLock.app
+          plutil -lint build/FocusLock.app/Contents/Info.plist
+          test -x build/FocusLock.app/Contents/Resources/focuslock
+
+      - name: Tests
+        run: tests/run.sh

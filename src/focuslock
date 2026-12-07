@@ -66,6 +66,12 @@ normalise_phrase() {
   p="${p//“/$dq}"
   p="${p//”/$dq}"
   p="${(L)p}"
+  # Swift's Character.isWhitespace also counts these as breaks; turn them into plain spaces
+  # first (zsh would split on them but keep the empty words between repeats). Written as UTF-8
+  # bytes so the pattern means the same in any locale.
+  local ws=$'(\r|\v|\f|\xc2\x85|\xc2\xa0|\xe1\x9a\x80|\xe2\x80\x80|\xe2\x80\x81|\xe2\x80\x82|\xe2\x80\x83|\xe2\x80\x84|\xe2\x80\x85|\xe2\x80\x86|\xe2\x80\x87|\xe2\x80\x88|\xe2\x80\x89|\xe2\x80\x8a|\xe2\x80\xa8|\xe2\x80\xa9|\xe2\x80\xaf|\xe2\x81\x9f|\xe3\x80\x80)'
+  p="${p//${~ws}/ }"
+  local IFS=$' \t\n'
   p="${(j: :)${=p}}"
   printf '%s' "$p"
 }
@@ -440,7 +446,11 @@ resolve_bundle_id() {
 # Prints the domain, or exits 1.
 normalise_domain() {
   local s="${(L)1}"
-  s="${s##*://}"
+  # Trim surrounding whitespace, like Swift's trimmingCharacters(in: .whitespacesAndNewlines)
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  # Drop the scheme up to the first "://" only (a later one can sit in the query string)
+  s="${s#*://}"
   s="${s%%[/?#]*}"
   s="${s%%:*}"
   if [[ "$s" == www.* ]]; then
@@ -456,6 +466,22 @@ normalise_domain() {
     exit 1
   fi
   printf '%s' "$s"
+}
+
+# Print "focus|break ROUND PHASE_END" (ROUND 1-based) for a session at NOW.
+# Usage: pomodoro_phase FOCUS BREAK START NOW (seconds). Must match Pomodoro.phase in src/Core.swift.
+pomodoro_phase() {
+  local focus=$1 break=$2 start=$3 now=$4
+  local cycle=$(( focus + break ))
+  local e=$(( now - start ))
+  (( e < 0 )) && e=0
+  local r=$(( e / cycle ))
+  local within=$(( e - r * cycle ))
+  if (( within < focus )); then
+    printf 'focus %d %d\n' $(( r + 1 )) $(( start + r * cycle + focus ))
+  else
+    printf 'break %d %d\n' $(( r + 1 )) $(( start + (r + 1) * cycle ))
+  fi
 }
 
 cmd_pomodoro() {
@@ -587,18 +613,9 @@ cmd_status() {
       local focus break rounds start
       read -r focus break rounds start < "$POMODORO" || true
       if [[ "$focus" =~ ^[0-9]+$ && "$break" =~ ^[0-9]+$ && "$rounds" =~ ^[0-9]+$ && "$start" =~ ^[0-9]+$ ]]; then
-        local cycle=$(( focus + break ))
-        local e=$(( now - start ))
-        local r=$(( e / cycle ))
-        local within=$(( e - r * cycle ))
-        local phase phase_end
-        if (( within < focus )); then
-          phase="focus"
-          phase_end=$(( start + r * cycle + focus ))
-        else
-          phase="break"
-          phase_end=$(( start + (r + 1) * cycle ))
-        fi
+        local phase r phase_end
+        read -r phase r phase_end <<< "$(pomodoro_phase "$focus" "$break" "$start" "$now")"
+        (( r -= 1 ))
         local pleft=$(( phase_end - now ))
         (( pleft < 0 )) && pleft=0
         local label="round $(( r + 1 )) of $rounds"
@@ -710,4 +727,5 @@ main() {
   esac
 }
 
-main "$@"
+# Tests source this file with FOCUSLOCK_NO_MAIN=1 to reach the functions without running a command
+[[ -n "${FOCUSLOCK_NO_MAIN:-}" ]] || main "$@"

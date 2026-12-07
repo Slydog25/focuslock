@@ -36,17 +36,6 @@ let msgRowIDFile = supportDir.appendingPathComponent("msgrowid")
 let agentPlist = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/LaunchAgents/com.focuslock.agent.plist")
 
-// Must match the zsh CLI's normalise_phrase exactly.
-func normalisePhrase(_ text: String) -> String {
-    var s = text
-    s = s.replacingOccurrences(of: "\u{2019}", with: "'")
-    s = s.replacingOccurrences(of: "\u{2018}", with: "'")
-    s = s.replacingOccurrences(of: "\u{201C}", with: "\"")
-    s = s.replacingOccurrences(of: "\u{201D}", with: "\"")
-    s = s.lowercased()
-    return s.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-}
-
 func sha256Hex(_ text: String) -> String {
     let digest = SHA256.hash(data: Data(text.utf8))
     return digest.map { String(format: "%02x", $0) }.joined()
@@ -58,38 +47,11 @@ func ensureSupportDir() {
 
 // MARK: - Pomodoro
 
-// Must match the CLI/launcher: one line "FOCUS_SECS BREAK_SECS ROUNDS START_EPOCH".
-struct Pomodoro {
-    let focus: TimeInterval
-    let brk: TimeInterval
-    let rounds: Int
-    let start: Date
-
+// File format: one line "FOCUS_SECS BREAK_SECS ROUNDS START_EPOCH". Phase maths lives in Core.swift.
+extension Pomodoro {
     static func load() -> Pomodoro? {
         guard let str = try? String(contentsOf: pomodoroFile, encoding: .utf8) else { return nil }
-        let parts = str.trimmingCharacters(in: .whitespacesAndNewlines)
-            .split(whereSeparator: { $0.isWhitespace })
-        guard parts.count == 4,
-              let focus = TimeInterval(parts[0]), focus > 0,
-              let brk = TimeInterval(parts[1]), brk >= 0,
-              let rounds = Int(parts[2]), rounds > 0,
-              let startEpoch = TimeInterval(parts[3]) else { return nil }
-        return Pomodoro(focus: focus, brk: brk, rounds: rounds,
-                        start: Date(timeIntervalSince1970: startEpoch))
-    }
-
-    func phase(at now: Date) -> (isBreak: Bool, round: Int, phaseEnd: Date) {
-        let cycle = focus + brk
-        let e = now.timeIntervalSince(start)
-        let r = Int(floor(e / cycle))
-        let within = e - Double(r) * cycle
-        if within < focus {
-            let end = start.addingTimeInterval(Double(r) * cycle + focus)
-            return (false, r + 1, end)
-        } else {
-            let end = start.addingTimeInterval(Double(r + 1) * cycle)
-            return (true, r + 1, end)
-        }
+        return parse(str)
     }
 }
 
