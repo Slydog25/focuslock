@@ -17,7 +17,7 @@ mkdir -p "$APP/Contents/Resources"; [[ -f src/FocusLock.icns ]] && cp src/FocusL
 OBJ=build/obj; mkdir -p $OBJ
 for arch in arm64 x86_64; do
   swiftc -O -swift-version 5 -parse-as-library -target $arch-apple-macos14 \
-    src/FocusLock.swift src/Launcher.swift src/Tutorial.swift src/LockIn.swift \
+    src/Core.swift src/FocusLock.swift src/Launcher.swift src/Tutorial.swift src/LockIn.swift \
     -o "$OBJ/FocusLock-$arch" -framework Cocoa -framework CryptoKit
 done
 lipo -create "$OBJ/FocusLock-arm64" "$OBJ/FocusLock-x86_64" -output "$APP/Contents/MacOS/FocusLock"
