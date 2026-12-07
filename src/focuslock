@@ -560,12 +560,25 @@ cmd_pomodoro() {
   print_lockin
 }
 
+# The running lock keeps its own copy of the session (so editing these files can't end it) and
+# checks the code itself: hand it the code and wait for it to end. Only if no lock answers
+# (the app isn't running) check the code here and clean up directly.
+UNLOCK_REQUEST="$SUPPORT/unlock-request"
+DEFAULTS_DOMAIN=com.focuslock.app
+
+session_end() {
+  local v
+  v=$(defaults read "$DEFAULTS_DOMAIN" sessionEnd 2>/dev/null) || v=0
+  [[ "$v" =~ ^[0-9]+$ ]] || v=0
+  print -r -- $v
+}
+
 cmd_unlock() {
   local was_locked=0
-  if is_locked; then
+  if is_locked || (( $(session_end) > $(date +%s) )); then
     was_locked=1
   fi
-  if (( was_locked )) && [[ -f "$HASH" ]]; then
+  if (( was_locked )); then
     local code=""
     if (( $# > 0 )); then
       code="$1"
@@ -579,16 +592,47 @@ cmd_unlock() {
       printf '\n'
     fi
     code="${code//[^0-9]/}"
-    local expected
-    expected=$(tr -d '[:space:]' < "$HASH" | tr '[:upper:]' '[:lower:]')
+
+    # Ask the running lock first
+    mkdir -p "$SUPPORT"
+    ( umask 077; printf '%s\n' "$code" > "$UNLOCK_REQUEST" )
+    local i
+    for (( i = 0; i < 40; i++ )); do
+      sleep 0.1
+      [[ -e "$UNLOCK_REQUEST" ]] || break
+    done
+    if [[ ! -e "$UNLOCK_REQUEST" ]]; then
+      # The lock read the request; it removes the session files on its way out
+      for (( i = 0; i < 50; i++ )); do
+        [[ -f "$STATE" ]] || { echo "Unlocked"; return 0; }
+        sleep 0.1
+      done
+      sleep 1
+      echo "Wrong code" >&2
+      exit 1
+    fi
+    rm -f "$UNLOCK_REQUEST"
+
+    # No lock answered: check the code against the session's own record if there is one
+    local expected=""
+    if (( $(session_end) > $(date +%s) )); then
+      expected=$(defaults read "$DEFAULTS_DOMAIN" sessionPasscodeHash 2>/dev/null || true)
+    fi
+    [[ -n "$expected" ]] || expected=$(tr -d '[:space:]' < "$HASH" 2>/dev/null || true)
+    expected=$(print -r -- "$expected" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
     local got
     got=$(printf %s "$code" | shasum -a 256 | cut -d' ' -f1)
-    if [[ "$got" != "$expected" ]]; then
+    if [[ -z "$expected" || "$got" != "$expected" ]]; then
       sleep 2
       echo "Wrong code" >&2
       exit 1
     fi
   fi
+  # Forget the session first, so the lock doesn't come back once it's stopped
+  defaults delete "$DEFAULTS_DOMAIN" sessionEnd >/dev/null 2>&1 || true
+  defaults delete "$DEFAULTS_DOMAIN" sessionFiles >/dev/null 2>&1 || true
+  defaults delete "$DEFAULTS_DOMAIN" sessionStart >/dev/null 2>&1 || true
+  defaults delete "$DEFAULTS_DOMAIN" sessionPasscodeHash >/dev/null 2>&1 || true
   rm -f "$STATE"
   rm -f "$MSGROWID"
   rm -f "$POMODORO"
@@ -615,7 +659,7 @@ cmd_status() {
       if [[ "$focus" =~ ^[0-9]+$ && "$break" =~ ^[0-9]+$ && "$rounds" =~ ^[0-9]+$ && "$start" =~ ^[0-9]+$ ]]; then
         local phase r phase_end
         read -r phase r phase_end <<< "$(pomodoro_phase "$focus" "$break" "$start" "$now")"
-        (( r -= 1 ))
+        r=$(( r - 1 ))
         local pleft=$(( phase_end - now ))
         (( pleft < 0 )) && pleft=0
         local label="round $(( r + 1 )) of $rounds"

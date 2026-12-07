@@ -87,6 +87,37 @@ func checkSwiftOnly() {
         lastEnd = end
     }
     expect("phase-monotonic", "25/5x4", ok ? "ok" : "broken", "ok")
+
+    // Update check: is the latest release newer than the running version?
+    for (cand, cur, want) in [("v1.1", "1.0", true), ("1.0", "1.0", false), ("v1.0.0", "1.0", false),
+                              ("v1.0.1", "1.0", true), ("v1.10", "1.9", true), ("v1.9", "1.10", false),
+                              ("v2", "1.99.99", true), ("v1.2-beta", "1.1", true), ("garbage", "1.0", false)] {
+        expect("newer", "\(cand) vs \(cur)", "\(FocusLockCore.isNewerVersion(cand, than: cur))", "\(want)")
+    }
+
+    // Messages attributedBody: a hand-built typedstream blob, short and with a 2-byte length
+    func blob(_ text: String) -> Data {
+        let utf8 = Array(text.utf8)
+        var b: [UInt8] = [0x04, 0x0B] + Array("streamtyped".utf8) + [0x81, 0xE8, 0x03, 0x84, 0x01, 0x40, 0x84, 0x84, 0x84, 0x12]
+        b += Array("NSAttributedString".utf8) + [0x00, 0x84, 0x84, 0x08] + Array("NSObject".utf8) + [0x00, 0x85, 0x92, 0x84, 0x84, 0x84, 0x08]
+        b += Array("NSString".utf8) + [0x01, 0x94, 0x84, 0x01, 0x2B]
+        if utf8.count < 0x80 { b.append(UInt8(utf8.count)) } else { b += [0x81, UInt8(utf8.count & 0xFF), UInt8(utf8.count >> 8)] }
+        return Data(b + utf8 + [0x86, 0x84, 0x02, 0x69, 0x49, 0x01])
+    }
+    let long = String(repeating: "12345 ", count: 60) + "caf\u{E9} \u{1F600}"
+    for text in ["hello", "", long] {
+        expect("attributedBody", String(text.prefix(20)), FocusLockCore.attributedBodyText(blob(text)) ?? "nil", text)
+    }
+    for bad in [Data(), Data("streamtyped".utf8), blob("hello").prefix(40)] {
+        expect("attributedBody", "bad \(bad.count) bytes", FocusLockCore.attributedBodyText(Data(bad)) ?? "nil", "nil")
+    }
+    #if os(macOS)
+    // Blobs as the system archives them (Messages uses the same format)
+    for text in ["open sesame 12345", long] {
+        let data = NSArchiver.archivedData(withRootObject: NSAttributedString(string: text))
+        expect("attributedBody-archiver", String(text.prefix(20)), FocusLockCore.attributedBodyText(data) ?? "nil", text)
+    }
+    #endif
 }
 
 let args = CommandLine.arguments

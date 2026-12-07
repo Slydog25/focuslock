@@ -209,7 +209,11 @@ final class TextWatcher {
     private let onMatch: () -> Void
     private let onStatus: (Status) -> Void
 
-    init(onMatch: @escaping () -> Void, onStatus: @escaping (Status) -> Void) {
+    /// The text phrase hash from when the lock started (see SessionGuard), not the file on disk
+    private let expectedHash: String?
+
+    init(expectedHash: String?, onMatch: @escaping () -> Void, onStatus: @escaping (Status) -> Void) {
+        self.expectedHash = expectedHash
         self.onMatch = onMatch
         self.onStatus = onStatus
     }
@@ -223,7 +227,7 @@ final class TextWatcher {
     }
 
     func start() {
-        guard FileManager.default.fileExists(atPath: textPhraseFile.path) else {
+        guard expectedHash != nil else {
             onStatus(.disabled)
             return
         }
@@ -387,23 +391,11 @@ final class TextWatcher {
         return false
     }
 
-    private func readExpectedHash() -> String? {
-        guard let str = try? String(contentsOf: textPhraseFile, encoding: .utf8) else { return nil }
-        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return trimmed.isEmpty ? nil : trimmed
-    }
+    private func readExpectedHash() -> String? { expectedHash }
 
-    // attributedBody blobs are NSKeyedArchiver/typedstream data. Only attempt
-    // NSUnarchiver when the blob has the expected "streamtyped" header.
+    // attributedBody blobs are typedstream archives of an NSAttributedString (see Core.swift)
     static func decodeAttributedBody(_ data: Data) -> String? {
-        let header: [UInt8] = [0x04, 0x0B] + Array("streamtyped".utf8)
-        guard data.count >= header.count else { return nil }
-        let prefix = [UInt8](data.prefix(header.count))
-        guard prefix == header else { return nil }
-        guard let obj = NSUnarchiver.unarchiveObject(with: data) as? NSAttributedString else {
-            return nil
-        }
-        return obj.string
+        FocusLockCore.attributedBodyText(data)
     }
 }
 
@@ -720,6 +712,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     var textStatusLabel: NSTextField?
     var lastTextStatus: TextWatcher.Status = .disabled
 
+    var session: SessionGuard?
+
     // Pomodoro
     var pomodoro: Pomodoro?
     var inBreak = false
@@ -787,12 +781,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         NSApp.mainMenu = NSMenu()
 
         ensureSupportDir()
-        guard let end = readEndTime(), end > Date() else {
+        // From here on the session is what this lock saw at the start, whatever happens on disk
+        guard let session = SessionGuard.establish(), session.end > Date() else {
             cleanupAndExit(reopenLauncher: false)   // a lock that ran out while the Mac was off
         }
-        endTime = end
+        self.session = session
+        endTime = session.end
+        lockStartedAt = session.start
 
-        lockIn = LockIn.load()
+        lockIn = session.lockIn
         if lockIn == nil {
             buildWindows()
             applyKiosk()
@@ -819,6 +816,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 self.fullScreenExitGeneration += 1
                 self.fullScreenExitInProgress = false
                 self.restoreAppsAfterLockIn()
+                // Not a proper end (that goes through cleanupAndExit): come back once stopped
+                if let s = self.session, s.end > Date() { s.scheduleRelaunch() }
             }
             // Give the unhide requests a moment to reach the apps before dying
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
@@ -852,6 +851,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         syncSystemVolume()
 
         let watcher = TextWatcher(
+            expectedHash: session.textHash,
             onMatch: { [weak self] in
                 Task { @MainActor in self?.cleanupAndExit() }
             },
@@ -930,13 +930,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
     // MARK: State
 
-    func readEndTime() -> Date? {
-        guard let str = try? String(contentsOf: stateFile, encoding: .utf8) else { return nil }
-        let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let secs = TimeInterval(trimmed) else { return nil }
-        return Date(timeIntervalSince1970: secs)
-    }
-
     func cleanupAndExit(reopenLauncher: Bool = true) -> Never {
         fullScreenExitGeneration += 1
         fullScreenExitInProgress = false
@@ -951,6 +944,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         }
         try? FileManager.default.removeItem(at: msgRowIDFile)
         try? FileManager.default.removeItem(at: agentPlist)
+        session?.finish()
+        SessionGuard.clearSaved()
         if reopenLauncher { openLauncher() }
         allowQuit = true
         exit(0)
@@ -1236,7 +1231,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             bottom.setCustomSpacing(12, after: fieldContainer)
             updateTextStatus(lastTextStatus)
 
-            if !FileManager.default.fileExists(atPath: hashFile.path) {
+            if session?.passcodeHash == nil {
                 passField.isEnabled = false
                 unlockButton.isEnabled = false
                 passCountLabel.stringValue = "No passcode set (run: focuslock passcode)"
@@ -1413,17 +1408,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     // MARK: Tick
 
     func tick() {
-        if let end = readEndTime() {
-            endTime = end
-        } else {
-            cleanupAndExit()
-        }
+        guard let session = session else { cleanupAndExit() }
+        endTime = session.end
         if Date() >= endTime {
             cleanupAndExit()
         }
+        // Deleting or editing the files can't end or soften the lock; they're put back
+        session.enforce()
+        if let code = session.takeUnlockRequest() {
+            if passcodeMatches(code) {
+                flLog("session: unlocked with the code from focuslock unlock")
+                cleanupAndExit()
+            }
+            flLog("session: wrong code from focuslock unlock")
+        }
 
-        pomodoro = Pomodoro.load()
-        lockIn = LockIn.load()
+        pomodoro = session.pomodoro
+        lockIn = session.lockIn
         var phase: (isBreak: Bool, round: Int, phaseEnd: Date)? = nil
         if let session = pomodoro {
             let p = session.phase(at: Date())
@@ -1486,7 +1487,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     /// When the lock started: the state file's modification date (written by the CLI at start).
     func lockStartDate() -> Date {
         if let d = lockStartedAt { return d }
-        let d = ((try? FileManager.default.attributesOfItem(atPath: stateFile.path))?[.modificationDate] as? Date) ?? Date()
+        let d = session?.start ?? Date()
         lockStartedAt = d
         return d
     }
@@ -1909,6 +1910,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                             }
                             if !focused { flLog("restore: window menu pressed=\(pressed), still not in front") }
                         }
+                        // After an earlier window went full screen, this one is on a desktop that isn't
+                        // showing. Activating the app makes macOS switch to the desktop with its windows,
+                        // which focusing one window doesn't always do (Safari, TextEdit, Preview)
+                        if !focused {
+                            app.activate(options: [.activateAllWindows])
+                            for _ in 0..<6 {
+                                usleep(250_000)
+                                _ = FullScreenControl.focusWindow(pid: pid, windowID: wid, element: el)
+                                if blockUntil(0.35, inFront) { focused = true; break }
+                            }
+                            flLog("restore: activate app, in front=\(focused)")
+                        }
                         if focused {
                             usleep(250_000)   // let the switch animation finish
                             method = "focus+ax"
@@ -1928,7 +1941,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                                 ok = blockUntil(1.0, isFull)
                             }
                         } else {
-                            method = "nofocus"
+                            // Not confirmed in front, but the app may still take the request
+                            method = "nofocus+ax"
+                            FullScreenControl.setFullScreen(el, true)
+                            ok = blockUntil(1.0, isFull)
                         }
                     }
                     flLog("restore fullscreen \(id)#\(wid) ok=\(ok) method=\(method) "
@@ -1978,11 +1994,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                !except.contains(app.processIdentifier),
                !li.allowsApp(app.bundleIdentifier),
                !app.isHidden || onScreenPIDs.contains(app.processIdentifier) {
-                let ok = app.hide()
+                app.hide()
                 if let id = app.bundleIdentifier, !hiddenByLockIn.contains(id) {
                     hiddenByLockIn.insert(id)
                     changed = true
-                    flLog("hide \(id) -> \(ok)")
+                    // hide() often returns false even though the app does hide a moment later,
+                    // so log whether it actually ended up hidden instead
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                        flLog("hide \(id) -> \(app.isHidden ? "hidden" : "still visible")")
+                    }
                 }
             }
         }
@@ -2703,8 +2723,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
     func passcodeMatches(_ entered: String) -> Bool {
         let digits = String(entered.filter { $0.isASCII && $0.isNumber })
-        guard let stored = try? String(contentsOf: hashFile, encoding: .utf8) else { return false }
-        let expected = stored.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let expected = session?.passcodeHash else { return false }
         let digest = SHA256.hash(data: Data(digits.utf8))
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         return hex == expected
@@ -2715,7 +2734,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         if Date() < fieldDisabledUntil { return }
         // Text pasted or set without a change event can still contain spaces
         let entered = String(field.stringValue.filter { $0.isASCII && $0.isNumber })
-        guard FileManager.default.fileExists(atPath: hashFile.path) else { return }
+        guard session?.passcodeHash != nil else { return }
         if passcodeMatches(entered) {
             cleanupAndExit()
         } else {
@@ -2732,7 +2751,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                     guard let self = self else { return }
                     self.errorLabel?.stringValue = ""
                     self.errorLabel?.isHidden = true
-                    if FileManager.default.fileExists(atPath: hashFile.path) {
+                    if self.session?.passcodeHash != nil {
                         self.passField?.isEnabled = true
                         self.unlockButton?.isEnabled = true
                     }
@@ -2808,10 +2827,21 @@ struct Main {
             guard let s = try? String(contentsOf: stateFile, encoding: .utf8),
                   let t = TimeInterval(s.trimmingCharacters(in: .whitespacesAndNewlines)) else { return false }
             return Date(timeIntervalSince1970: t) > Date()
-        }()
+        }() || CodeCustody.sessionActive
         guard args.contains("--lock") || lockActive else {
             LauncherController.run()   // opened from Finder/Dock: show the launcher window
             return
+        }
+        // Opened from Finder or the Dock while the lock is already running (during a break, say):
+        // bring that lock forward rather than starting a second one
+        if !args.contains("--lock") {
+            let me = ProcessInfo.processInfo.processIdentifier
+            if let running = NSWorkspace.shared.runningApplications.first(where: {
+                $0.bundleIdentifier == Bundle.main.bundleIdentifier && $0.processIdentifier != me
+            }) {
+                running.activate()
+                exit(0)
+            }
         }
         let delegate = AppDelegate()
         app.delegate = delegate

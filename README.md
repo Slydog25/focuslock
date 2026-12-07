@@ -42,11 +42,19 @@ The core idea is accountability. You give your 40-digit emergency code to someon
 
 ## Privacy
 
-Everything stays on your Mac. FocusLock reads new messages from the local Messages database only while a lock is active, and only to look for your code. It stores only a SHA-256 hash of the code for checking, plus a copy of the code readable only by your user account, which is shown in the app. The only network request is downloading the current song's album art from Spotify's image server. There are no analytics and no accounts.
+Everything stays on your Mac. FocusLock reads new messages from the local Messages database only while a lock is active, and only to look for your code. It stores only a SHA-256 hash of the code for checking, plus a copy of the code readable only by your user account, which is shown in the app. While a lock runs, that copy is moved into your login keychain and the app hides it, so it can't be looked up during a break; it comes back when the lock ends. The only network requests are downloading the current song's album art from Spotify's image server, and, when the launcher opens, asking GitHub for the latest FocusLock release (turn this off with FocusLock > Check for Updates Automatically). There are no analytics and no accounts.
+
+## While a lock runs
+
+During a Pomodoro break or in app and website mode you can use Finder and Terminal, so the lock doesn't trust the files in `~/Library/Application Support/FocusLock`. It keeps its own copy of the session from when it started (end time, Pomodoro and focus settings, code hashes and its LaunchAgent) and puts back any of those files that are deleted, edited or added. A copy is also kept in FocusLock's preferences, so a lock that's killed comes back with the same session, and a lock stopped with `launchctl` loads itself again. The code ends the lock the usual ways: the lock screen, the timer bar, a text, or `focuslock unlock`.
+
+## Updates
+
+The launcher checks GitHub for a newer release each time it opens and shows a banner when there is one; FocusLock > Check for Updates checks on demand. Download the DMG from the release page and drag FocusLock into Applications to replace the old copy (not during a lock).
 
 ## Command line
 
-The app bundle includes a CLI at `FocusLock.app/Contents/Resources/focuslock`. `focuslock unlock` needs the code (pass it as an argument or type it when asked), so it can't be used to skip a Pomodoro break; it also works over SSH from another machine, since Terminal is blocked while locked.
+The app bundle includes a CLI at `FocusLock.app/Contents/Resources/focuslock`. `focuslock unlock` needs the code (pass it as an argument or type it when asked), so it can't be used to skip a Pomodoro break; the running lock checks the code against its own copy of the session; it also works over SSH from another machine, since Terminal is blocked while locked.
 
 ```
 Usage:
@@ -98,6 +106,7 @@ When no lock is running, run these in Terminal, then delete FocusLock from Appli
 launchctl bootout gui/$(id -u)/com.focuslock.agent 2>/dev/null
 rm -f ~/Library/LaunchAgents/com.focuslock.agent.plist
 rm -rf ~/Library/Application\ Support/FocusLock
+defaults delete com.focuslock.app 2>/dev/null
 ```
 
 The last line also deletes your emergency code and text-unlock settings. You can then remove FocusLock from System Settings > Privacy & Security > Accessibility and Full Disk Access.
