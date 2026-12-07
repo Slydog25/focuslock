@@ -659,7 +659,7 @@ cmd_status() {
       if [[ "$focus" =~ ^[0-9]+$ && "$break" =~ ^[0-9]+$ && "$rounds" =~ ^[0-9]+$ && "$start" =~ ^[0-9]+$ ]]; then
         local phase r phase_end
         read -r phase r phase_end <<< "$(pomodoro_phase "$focus" "$break" "$start" "$now")"
-        (( r -= 1 ))
+        r=$(( r - 1 ))
         local pleft=$(( phase_end - now ))
         (( pleft < 0 )) && pleft=0
         local label="round $(( r + 1 )) of $rounds"
