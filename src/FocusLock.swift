@@ -1685,6 +1685,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             }
             fullScreenExitInProgress = false
             lastOpenAttempt = .distantPast
+            // The last window visited leaves the screen on its desktop. Go to the focus app's window
+            // (switching to its full-screen desktop if it has one), not just activate the app
+            let target = focusApp(li)
+            if let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == target }) {
+                let pid = app.processIdentifier
+                if let fw = FullScreenControl.fullScreenWindows().first(where: { $0.pid == pid }) {
+                    _ = FullScreenControl.focusWindow(pid: pid, windowID: fw.windowID, element: nil)
+                } else {
+                    app.activate(options: [.activateAllWindows])
+                }
+            }
             enforceLockIn(li)
             return
         }
