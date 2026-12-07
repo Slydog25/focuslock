@@ -2229,7 +2229,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         } else {
             makeSessionPanel().update(time: clock(remaining),
                                       label: "Focus · round \(phase.round) of \(session.rounds)",
-                                      detail: withPlace("break at " + formatter.string(from: phase.phaseEnd)),
+                                      detail: withPlace((phase.round >= session.rounds ? "ends " : "break at ")
+                                                        + formatter.string(from: phase.phaseEnd)),
                                       progress: progress, isBreak: false, unlockTitle: "Unlock…")
         }
     }
@@ -2287,7 +2288,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                     continue
                 }
                 let round = min(max(phase.round, 1), session.rounds)
-                label.stringValue = "Round \(round) of \(session.rounds) · break at "
+                label.stringValue = "Round \(round) of \(session.rounds) · "
+                    + (round >= session.rounds ? "ends " : "break at ")
                     + timeFormatter.string(from: phase.phaseEnd)
             } else {
                 label.stringValue = "Focus · ends " + timeFormatter.string(from: endTime)

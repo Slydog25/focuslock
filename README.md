@@ -24,7 +24,7 @@ The core idea is accountability. You give your 40-digit emergency code to someon
 
 ## Requirements
 
-- macOS 14 Sonoma or later, on Apple Silicon or Intel.
+- macOS 14 Sonoma or later, on Apple Silicon or Intel. So far it has only been tested on a recent macOS on Apple Silicon. Older versions and Intel Macs should work, but taking other apps out of full screen relies on undocumented macOS behaviour and may not work there; the rest of the lock still does. Please open an issue if something breaks.
 - The Spotify desktop app (optional, for music controls).
 - An iPhone with Text Message Forwarding enabled for this Mac if you want SMS (green bubble) texts to unlock. iMessages work without it.
 
@@ -75,6 +75,18 @@ You need the Xcode command line tools.
 - `./build.sh --install` installs to `~/Applications` and the CLI to `~/.local/bin`.
 - `./package.sh` makes `dist/FocusLock.dmg`.
 - `tools/make_icns.sh` builds the icon.
+
+## Uninstall
+
+When no lock is running, run these in Terminal, then delete FocusLock from Applications:
+
+```
+launchctl bootout gui/$(id -u)/com.focuslock.agent 2>/dev/null
+rm -f ~/Library/LaunchAgents/com.focuslock.agent.plist
+rm -rf ~/Library/Application\ Support/FocusLock
+```
+
+The last line also deletes your emergency code and text-unlock settings. You can then remove FocusLock from System Settings > Privacy & Security > Accessibility and Full Disk Access.
 
 ## Safety
 
