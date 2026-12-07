@@ -1,0 +1,5 @@
+build/
+.aider*
+aider*.log
+.aider*
+dist/

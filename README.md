@@ -1,0 +1,80 @@
+# FocusLock
+
+Locks your Mac's screen for a set time so the only thing you can use is Spotify's playback controls.
+
+![FocusLock lock screen](screenshots/lock-screen.jpg)
+
+## How it works
+
+The core idea is accountability. You give your 40-digit emergency code to someone you trust, like a friend or a parent, and you don't keep a copy yourself. If you really need out, they text you the code and the lock ends. Any message containing the code, from anyone, works. The code can also be typed on the lock screen; a wrong code pauses entry for 10 seconds.
+
+## Features
+
+- Lock for 30 min, 1 hr, 2 hrs, a custom length, or until a set time. A lock can be up to 12 hours.
+- Full-screen lock on every display that blocks Cmd-Tab, Force Quit, the Dock and the menu bar.
+- Spotify play, pause, skip and volume controls, with the album art as the background.
+- Click the timer to switch between the countdown and the clock.
+- Battery indicator.
+- Runs as a LaunchAgent, so a lock is designed to come back after a restart or logout.
+- Built-in help tutorial.
+
+## Requirements
+
+- macOS 14 Sonoma or later, on Apple Silicon or Intel.
+- The Spotify desktop app (optional, for music controls).
+- An iPhone with Text Message Forwarding enabled for this Mac if you want SMS (green bubble) texts to unlock. iMessages work without it.
+
+## Install
+
+1. Download `FocusLock.dmg` from the Releases page.
+2. Open it, open FocusLock and click "Move to Applications" (or drag it there).
+3. The app isn't notarized by Apple yet, so the first time macOS will refuse to open it. Go to System Settings > Privacy & Security, scroll down and click "Open Anyway".
+
+## One-time setup
+
+- **Spotify control:** macOS asks for permission to control Spotify. You can also use the button on the last page of the tutorial.
+- **Full Disk Access for text unlock:** go to System Settings > Privacy & Security > Full Disk Access and add FocusLock. This is needed only to read incoming messages from the local Messages database.
+
+## Privacy
+
+Everything stays on your Mac. FocusLock reads new messages from the local Messages database only while a lock is active, and only to look for your code. It stores only a SHA-256 hash of the code for checking, plus a copy of the code readable only by your user account, which is shown in the app. The only network request is downloading the current song's album art from Spotify's image server. There are no analytics and no accounts.
+
+## Command line
+
+The app bundle includes a CLI at `FocusLock.app/Contents/Resources/focuslock`. `focuslock unlock` needs no code; it is meant for unlocking over SSH from another machine, since Terminal is blocked while locked.
+
+```
+Usage:
+  focuslock start DURATION   Lock the screen for DURATION (e.g. 60, 90m, 1h, 1h30m, 45s)
+  focuslock DURATION         Shorthand for start
+  focuslock until TIME       Lock until a clock time (e.g. 10pm, 10:30pm, 22:00)
+  focuslock TIME             Shorthand, when TIME has am/pm or a colon
+  focuslock unlock           Emergency unlock
+  focuslock status           Show lock status
+  focuslock passcode         Generate a new 40-digit passcode
+  focuslock textphrase       Set a phrase that unlocks when texted
+  focuslock textphrase off   Disable text-message unlock
+  focuslock setup            Run the Spotify permission setup
+  focuslock help             Show this help
+```
+
+## Building from source
+
+You need the Xcode command line tools.
+
+- `./build.sh` builds `build/FocusLock.app`.
+- `./build.sh --install` installs to `~/Applications` and the CLI to `~/.local/bin`.
+- `./package.sh` makes `dist/FocusLock.dmg`.
+- `tools/make_icns.sh` builds the icon.
+
+## Safety
+
+FocusLock is designed to be hard to escape. Before you give your code away, test a short lock and test text unlock with the person holding your code. If something goes wrong, the lock still ends by itself when the timer runs out. This software is provided without warranty; see LICENSE.
+
+## License
+
+Copyright (C) 2026 Slydog25. Licensed under the GNU General Public License v3.0 (see LICENSE). You may use, modify and share it. If you distribute a modified version, it must also be released under GPL-3.0 with its source.
+
+## Trademarks
+
+FocusLock is not affiliated with or endorsed by Spotify or Apple. Spotify is a trademark of Spotify AB; Mac and macOS are trademarks of Apple Inc. If you distribute a modified version, please give it a different name and icon so it isn't confused with this project.

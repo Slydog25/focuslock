@@ -1,0 +1,288 @@
+#!/bin/zsh
+# FocusLock: lock your Mac's screen for a set time, with Spotify controls.
+# Copyright (C) 2026 Slydog25
+#
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU General Public License as published by the Free Software
+# Foundation, version 3.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT ANY
+# WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+# PARTICULAR PURPOSE. See the GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License along with
+# this program. If not, see <https://www.gnu.org/licenses/>.
+#
+# SPDX-License-Identifier: GPL-3.0-only
+set -euo pipefail
+
+SUPPORT="$HOME/Library/Application Support/FocusLock"
+STATE="$SUPPORT/end"
+HASH="$SUPPORT/passcode.sha256"
+TEXTPHRASE="$SUPPORT/textphrase.sha256"
+MSGROWID="$SUPPORT/msgrowid"
+PLIST="$HOME/Library/LaunchAgents/com.focuslock.agent.plist"
+# Find the app: the bundle this script ships inside (Contents/Resources/focuslock),
+# otherwise the usual install folders.
+APP_BIN=""
+for _app in "${0:A:h:h:h}" "$HOME/Applications/FocusLock.app" "/Applications/FocusLock.app"; do
+  if [[ "$_app" == *.app && -x "$_app/Contents/MacOS/FocusLock" ]]; then
+    APP_BIN="$_app/Contents/MacOS/FocusLock"; break
+  fi
+done
+[[ -n "$APP_BIN" ]] || APP_BIN="/Applications/FocusLock.app/Contents/MacOS/FocusLock"
+LABEL="com.focuslock.agent"
+
+usage() {
+  cat <<EOF
+Usage:
+  focuslock start DURATION   Lock the screen for DURATION (e.g. 60, 90m, 1h, 1h30m, 45s)
+  focuslock DURATION         Shorthand for start
+  focuslock until TIME       Lock until a clock time (e.g. 10pm, 10:30pm, 22:00)
+  focuslock TIME             Shorthand, when TIME has am/pm or a colon
+  focuslock unlock           Emergency unlock
+  focuslock status           Show lock status
+  focuslock passcode         Generate a new 40-digit passcode
+  focuslock textphrase       Set a phrase that unlocks when texted
+  focuslock textphrase off   Disable text-message unlock
+  focuslock setup            Run the Spotify permission setup
+  focuslock help             Show this help
+EOF
+}
+
+# Normalise a phrase identically to the app: straighten curly quotes,
+# lowercase, split on whitespace, join with single spaces.
+normalise_phrase() {
+  local p="$1"
+  local sq="'" dq='"'
+  p="${p//’/$sq}"
+  p="${p//‘/$sq}"
+  p="${p//“/$dq}"
+  p="${p//”/$dq}"
+  p="${(L)p}"
+  p="${(j: :)${=p}}"
+  printf '%s' "$p"
+}
+
+parse_duration() {
+  local d="$1"
+  local total=0
+  if [[ "$d" =~ ^[0-9]+$ ]]; then
+    total=$(( d * 60 ))
+  elif [[ "$d" =~ ^([0-9]+)h([0-9]+)m$ ]]; then
+    total=$(( ${match[1]} * 3600 + ${match[2]} * 60 ))
+  elif [[ "$d" =~ ^([0-9]+)h$ ]]; then
+    total=$(( ${match[1]} * 3600 ))
+  elif [[ "$d" =~ ^([0-9]+)m$ ]]; then
+    total=$(( ${match[1]} * 60 ))
+  elif [[ "$d" =~ ^([0-9]+)s$ ]]; then
+    total=$(( ${match[1]} ))
+  else
+    echo "Invalid duration: $d" >&2
+    exit 1
+  fi
+  echo "$total"
+}
+
+is_locked() {
+  [[ -f "$STATE" ]] || return 1
+  local end
+  end=$(cat "$STATE" 2>/dev/null | tr -d '[:space:]')
+  [[ "$end" =~ ^[0-9]+$ ]] || return 1
+  local now
+  now=$(date +%s)
+  (( end > now ))
+}
+
+write_plist() {
+  mkdir -p "$(dirname "$PLIST")"
+  cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.focuslock.agent</string>
+  <key>ProgramArguments</key><array><string>$APP_BIN</string><string>--lock</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>2</integer>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+</dict></plist>
+EOF
+}
+
+# Seconds from now until the next occurrence of a clock time:
+# 10pm, 10:30pm, 10 pm, 22:00, 7am. Without am/pm, 1-12 (10, 9:45) means whichever
+# of the morning or evening time comes next.
+seconds_until() {
+  local t="${(L)1// /}"
+  if [[ ! "$t" =~ ^([0-9]{1,2})(:([0-9]{2}))?(am|pm)?$ ]]; then
+    echo "Invalid time: $1 (try 10pm, 10:30pm or 22:00)" >&2
+    exit 1
+  fi
+  local h=$(( 10#${match[1]} )) m=$(( 10#${match[3]:-0} )) ampm="${match[4]}"
+  if (( m > 59 )); then echo "Invalid time: $1" >&2; exit 1; fi
+  local -a hours
+  if [[ -n "$ampm" ]]; then
+    if (( h < 1 || h > 12 )); then echo "Invalid time: $1" >&2; exit 1; fi
+    (( h == 12 )) && h=0
+    [[ "$ampm" == pm ]] && h=$(( h + 12 ))
+    hours=($h)
+  elif (( h == 0 || h > 12 )); then
+    if (( h > 23 )); then echo "Invalid time: $1" >&2; exit 1; fi
+    hours=($h)
+  else
+    hours=($(( h % 12 )) $(( h % 12 + 12 )))
+  fi
+  local now today best=0 hh end
+  now=$(date +%s)
+  today=$(date +%Y-%m-%d)
+  for hh in $hours; do
+    end=$(date -j -f "%Y-%m-%d %H:%M:%S" "$today $hh:$m:00" +%s)
+    (( end <= now )) && end=$(date -j -v+1d -f "%Y-%m-%d %H:%M:%S" "$today $hh:$m:00" +%s)
+    (( best == 0 || end < best )) && best=$end
+  done
+  echo $(( best - now ))
+}
+
+cmd_start_until() {
+  # Force clock-time parsing, so "until 10" means 10 o'clock, not 10 minutes
+  cmd_start "$1" time
+}
+
+cmd_start() {
+  local dur="$1"
+  local secs
+  if [[ "${2:-}" == time || "${(L)dur}" == *(am|pm)* || "$dur" == *:* ]]; then
+    secs=$(seconds_until "$dur")
+  else
+    secs=$(parse_duration "$dur")
+  fi
+  if (( secs <= 0 )); then
+    echo "Duration must be positive" >&2
+    exit 1
+  fi
+  if (( secs > 43200 )); then
+    echo "Lock must be 12h or less" >&2
+    exit 1
+  fi
+  if is_locked; then
+    echo "A lock is already active" >&2
+    exit 1
+  fi
+  if [[ ! -f "$HASH" ]]; then
+    echo "No passcode set. Run: focuslock passcode" >&2
+    exit 1
+  fi
+  mkdir -p "$SUPPORT"
+  local end
+  end=$(( $(date +%s) + secs ))
+  printf '%s\n' "$end" > "$STATE"
+  rm -f "$MSGROWID"
+  write_plist
+  launchctl bootout "gui/$UID/$LABEL" 2>/dev/null || true
+  launchctl bootstrap "gui/$UID" "$PLIST"
+  printf 'Locked until %s\n' "$(date -r "$end" '+%-I:%M %p')"
+}
+
+cmd_unlock() {
+  rm -f "$STATE"
+  rm -f "$MSGROWID"
+  launchctl bootout "gui/$UID/$LABEL" 2>/dev/null || true
+  rm -f "$PLIST"
+  pkill -x FocusLock 2>/dev/null || true
+  echo "Unlocked"
+}
+
+cmd_status() {
+  if is_locked; then
+    local end now left
+    end=$(cat "$STATE" | tr -d '[:space:]')
+    now=$(date +%s)
+    left=$(( end - now ))
+    printf 'Locked, %02d:%02d:%02d left\n' $(( left / 3600 )) $(( (left % 3600) / 60 )) $(( left % 60 ))
+  else
+    echo "Not locked"
+  fi
+}
+
+cmd_passcode() {
+  mkdir -p "$SUPPORT"
+  local code
+  # head closing the pipe early sends tr SIGPIPE; don't let pipefail treat that as an error
+  code=$( (LC_ALL=C tr -dc 0-9 </dev/urandom || true) | head -c 40 )
+  [[ ${#code} -eq 40 ]] || { echo "Failed to generate passcode" >&2; exit 1; }
+  printf %s "$code" | shasum -a 256 | cut -d' ' -f1 > "$HASH"
+  # Same code unlocks by text, and the launcher window shows it (file readable only by you)
+  printf %s "$code" | shasum -a 256 | cut -d' ' -f1 > "$TEXTPHRASE"
+  ( umask 077; printf '%s\n' "$code" > "$SUPPORT/passcode.txt" )
+  local grouped=""
+  local i
+  for (( i = 0; i < 40; i += 5 )); do
+    grouped+="${code:$i:5} "
+  done
+  echo "New passcode (also shown in the FocusLock window; works for texting too):"
+  echo "  ${grouped% }"
+}
+
+cmd_textphrase() {
+  if [[ "${1:-}" == "off" ]]; then
+    rm -f "$TEXTPHRASE"
+    echo "Text unlock disabled"
+    return
+  fi
+  local raw
+  if (( $# > 0 )); then
+    raw="$*"
+  else
+    printf 'Unlock phrase: '
+    read -r raw
+  fi
+  local phrase
+  phrase=$(normalise_phrase "$raw")
+  if (( ${#phrase} < 8 )); then
+    echo "Phrase must be at least 8 characters" >&2
+    exit 1
+  fi
+  mkdir -p "$SUPPORT"
+  printf %s "$phrase" | shasum -a 256 | cut -d' ' -f1 > "$TEXTPHRASE"
+  echo "Text unlock phrase set. Text it from any phone to end a lock."
+}
+
+cmd_setup() {
+  "$APP_BIN" --setup
+}
+
+main() {
+  if (( $# == 0 )); then
+    usage
+    exit 0
+  fi
+  local cmd="$1"
+  shift
+  case "$cmd" in
+    start)
+      if (( $# < 1 )); then usage; exit 1; fi
+      cmd_start "$1"
+      ;;
+    until)
+      if (( $# < 1 )); then usage; exit 1; fi
+      cmd_start_until "$*"
+      ;;
+    unlock) cmd_unlock ;;
+    status) cmd_status ;;
+    passcode) cmd_passcode ;;
+    textphrase) cmd_textphrase "$@" ;;
+    setup) cmd_setup ;;
+    help|-h|--help) usage ;;
+    *)
+      if [[ "$cmd" =~ ^[0-9] ]]; then
+        cmd_start "$cmd"
+      else
+        usage
+        exit 1
+      fi
+      ;;
+  esac
+}
+
+main "$@"
