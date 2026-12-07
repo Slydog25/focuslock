@@ -162,7 +162,9 @@ final class SessionGuard {
         defer { posix_spawnattr_destroy(&attr) }
         // A new session, so launchd stopping this process's group doesn't stop the helper too
         posix_spawnattr_setflags(&attr, Int16(0x0400))   // POSIX_SPAWN_SETSID
-        let argv: [UnsafeMutablePointer<CChar>?] = ["/bin/sh", "-c", script, agentPlist.path].map { strdup($0) } + [nil]
+        let plistPath: String = agentPlist.path
+        let args: [String] = ["/bin/sh", "-c", script, plistPath]
+        let argv: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) } + [nil]
         defer { argv.forEach { free($0) } }
         var pid: pid_t = 0
         let rc = posix_spawn(&pid, "/bin/sh", nil, &attr, argv, environ)
