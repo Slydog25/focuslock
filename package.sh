@@ -10,4 +10,7 @@ ln -s /Applications $STAGE/Applications
 cp LICENSE $STAGE/LICENSE.txt
 rm -f dist/FocusLock.dmg
 hdiutil create -quiet -volname FocusLock -srcfolder $STAGE -ov -format UDZO dist/FocusLock.dmg
+# The staged copy would show up in Spotlight as a second FocusLock: forget it and delete it
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$PWD/$STAGE/FocusLock.app" 2>/dev/null || true
+rm -rf $STAGE
 echo "dist/FocusLock.dmg ($(du -h dist/FocusLock.dmg | cut -f1))"

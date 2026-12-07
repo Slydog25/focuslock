@@ -22,6 +22,7 @@ HASH="$SUPPORT/passcode.sha256"
 TEXTPHRASE="$SUPPORT/textphrase.sha256"
 MSGROWID="$SUPPORT/msgrowid"
 POMODORO="$SUPPORT/pomodoro"
+LOCKIN="$SUPPORT/lockin"
 PLIST="$HOME/Library/LaunchAgents/com.focuslock.agent.plist"
 # Find the app: the bundle this script ships inside (Contents/Resources/focuslock),
 # otherwise the usual install folders.
@@ -41,12 +42,15 @@ Usage:
   focuslock DURATION         Shorthand for start
   focuslock until TIME       Lock until a clock time (e.g. 10pm, 10:30pm, 22:00)
   focuslock TIME             Shorthand, when TIME has am/pm or a colon
-  focuslock unlock           Emergency unlock
+  focuslock unlock [CODE]    Emergency unlock (needs the code)
   focuslock status           Show lock status
   focuslock passcode         Generate a new 40-digit passcode
   focuslock textphrase       Set a phrase that unlocks when texted
   focuslock textphrase off   Disable text-message unlock
   focuslock pomodoro [25/5x4]  Focus/break rounds (minutes; s suffix for seconds)
+  Add --app APP (repeatable) to stay in chosen apps, and --site DOMAIN
+  (repeatable, needs a browser in --app) to limit browsers to those websites
+  (works with start, until and pomodoro).
   focuslock setup            Run the Spotify permission setup
   focuslock help             Show this help
 EOF
@@ -134,6 +138,7 @@ write_plist() {
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>2</integer>
+  <key>ExitTimeOut</key><integer>30</integer>
   <key>LimitLoadToSessionType</key><string>Aqua</string>
 </dict></plist>
 EOF
@@ -180,15 +185,181 @@ seconds_until() {
   echo $(( best - now ))
 }
 
-cmd_start_until() {
-  # Force clock-time parsing, so "until 10" means 10 o'clock, not 10 minutes
-  cmd_start "$1" time
+# Parse --app/--site options into LI_APPS, LI_SITES and LI_REST.
+parse_lockin_opts() {
+  LI_APPS=()
+  LI_SITES=()
+  LI_REST=()
+  while (( $# > 0 )); do
+    case "$1" in
+      --app)
+        if (( $# < 2 )); then echo "Missing value for --app" >&2; exit 1; fi
+        LI_APPS+=("$2"); shift 2 ;;
+      --site)
+        if (( $# < 2 )); then echo "Missing value for --site" >&2; exit 1; fi
+        LI_SITES+=("$2"); shift 2 ;;
+      --*)
+        echo "Unknown option: $1" >&2; exit 1 ;;
+      *)
+        LI_REST+=("$1"); shift ;;
+    esac
+  done
+}
+
+# True when the bundle id is a supported browser.
+is_supported_browser() {
+  case "$1" in
+    com.apple.Safari|com.google.Chrome|company.thebrowser.Browser|com.brave.Browser|com.microsoft.edgemac|com.vivaldi.Vivaldi) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Validate lock-in options and resolve LI_BUNDLES / LI_DOMAINS. Run before writing files.
+check_lockin() {
+  LI_BUNDLES=()
+  LI_DOMAINS=()
+  if (( ${#LI_APPS} > 10 )); then
+    echo "Too many apps (max 10)" >&2
+    exit 1
+  fi
+  if (( ${#LI_SITES} > 10 )); then
+    echo "Too many websites (max 10)" >&2
+    exit 1
+  fi
+  local app bundle
+  for app in "${LI_APPS[@]}"; do
+    bundle=$(resolve_bundle_id "$app")
+    if (( ${LI_BUNDLES[(Ie)$bundle]} == 0 )); then
+      LI_BUNDLES+=("$bundle")
+    fi
+  done
+  local site domain
+  for site in "${LI_SITES[@]}"; do
+    domain=$(normalise_domain "$site")
+    if (( ${LI_DOMAINS[(Ie)$domain]} == 0 )); then
+      LI_DOMAINS+=("$domain")
+    fi
+  done
+  if (( ${#LI_DOMAINS} > 0 )); then
+    if (( ${#LI_BUNDLES} == 0 )); then
+      echo "--site needs --app with a browser" >&2
+      exit 1
+    fi
+    local has_browser=0 b
+    for b in "${LI_BUNDLES[@]}"; do
+      if is_supported_browser "$b"; then has_browser=1; break; fi
+    done
+    if (( ! has_browser )); then
+      echo "Website lock works with Safari, Chrome, Arc, Brave, Edge and Vivaldi" >&2
+      exit 1
+    fi
+  fi
+}
+
+# Write (or remove) the lockin file from the resolved LI_BUNDLES / LI_DOMAINS.
+write_lockin() {
+  if (( ${#LI_BUNDLES} > 0 )); then
+    local b d
+    for b in "${LI_BUNDLES[@]}"; do
+      printf 'app %s\n' "$b"
+    done > "$LOCKIN"
+    for d in "${LI_DOMAINS[@]}"; do
+      printf 'site %s\n' "$d"
+    done >> "$LOCKIN"
+  else
+    rm -f "$LOCKIN"
+  fi
+}
+
+# Display name of an app from its bundle id (falls back to the id)
+app_name_for() {
+  local p; p=$(mdfind "kMDItemCFBundleIdentifier == '$1'" 2>/dev/null | head -1)
+  if [[ -n "$p" ]]; then local n="${p:t}"; print -r -- "${n%.app}"; else print -r -- "$1"; fi
+}
+
+# Join names as "A", "A and B", "A, B and C".
+join_names() {
+  local -a names
+  names=("$@")
+  local n=${#names}
+  if (( n == 0 )); then
+    return
+  elif (( n == 1 )); then
+    printf '%s' "${names[1]}"
+  elif (( n == 2 )); then
+    printf '%s and %s' "${names[1]}" "${names[2]}"
+  else
+    local out="" i
+    for (( i = 1; i < n; i++ )); do
+      out+="${names[i]}, "
+    done
+    printf '%s and %s' "${out%, }" "${names[n]}"
+  fi
+}
+
+# Print "Notes and Google Chrome (desmos.com, docs.google.com)" from LI_BUNDLES / LI_DOMAINS.
+describe_lockin() {
+  if (( ${#LI_BUNDLES} == 0 )); then
+    return
+  fi
+  local -a names
+  names=()
+  local b
+  for b in "${LI_BUNDLES[@]}"; do
+    names+=("$(app_name_for "$b")")
+  done
+  local line
+  line=$(join_names "${names[@]}")
+  if (( ${#LI_DOMAINS} > 0 )); then
+    local domains
+    domains=${(j:, :)LI_DOMAINS}
+    printf '%s (%s)' "$line" "$domains"
+  else
+    printf '%s' "$line"
+  fi
+}
+
+# Read the lockin file (v2 or legacy) into LI_BUNDLES / LI_DOMAINS.
+read_lockin_file() {
+  LI_BUNDLES=()
+  LI_DOMAINS=()
+  [[ -f "$LOCKIN" ]] || return 0
+  local line first=1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" ]] && continue
+    if [[ "$line" == "app "* ]]; then
+      LI_BUNDLES+=("${line#app }")
+    elif [[ "$line" == "site "* ]]; then
+      LI_DOMAINS+=("${line#site }")
+    elif (( first )); then
+      # Legacy format: line 1 is a bundle id with no space.
+      LI_BUNDLES+=("$line")
+    else
+      # Legacy format: line 2 is a domain.
+      LI_DOMAINS+=("$line")
+    fi
+    first=0
+  done < "$LOCKIN"
+}
+
+# Print the "Focus is locked to ..." line when apps were given.
+print_lockin() {
+  if (( ${#LI_BUNDLES} > 0 )); then
+    printf 'Focus is locked to %s\n' "$(describe_lockin)"
+  fi
 }
 
 cmd_start() {
-  local dur="$1"
+  local mode="$1"
+  shift
+  parse_lockin_opts "$@"
+  local dur="${LI_REST[*]}"
+  if [[ -z "$dur" ]]; then
+    usage
+    exit 1
+  fi
   local secs
-  if [[ "${2:-}" == time || "${(L)dur}" == *(am|pm)* || "$dur" == *:* ]]; then
+  if [[ "$mode" == time || "${(L)dur}" == *(am|pm)* || "$dur" == *:* ]]; then
     secs=$(seconds_until "$dur")
   else
     secs=$(parse_duration "$dur")
@@ -209,18 +380,78 @@ cmd_start() {
     echo "No passcode set. Run: focuslock passcode" >&2
     exit 1
   fi
+  check_lockin
   mkdir -p "$SUPPORT"
   local end
   end=$(( $(date +%s) + secs ))
   printf '%s\n' "$end" > "$STATE"
   rm -f "$MSGROWID"
   rm -f "$POMODORO"
+  write_lockin
   load_agent
   printf 'Locked until %s\n' "$(date -r "$end" '+%-I:%M %p')"
+  print_lockin
+}
+
+# Resolve an app name or path to a bundle id. Prints the bundle id, or exits 1.
+resolve_bundle_id() {
+  local app="$1"
+  if [[ "$app" == *\"* || "$app" == *\\* ]]; then
+    echo "Invalid app name" >&2
+    exit 1
+  fi
+  local bundle=""
+  if [[ -d "$app" && "$app" == *.app ]]; then
+    bundle=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null || true)
+  fi
+  if [[ -z "$bundle" ]]; then
+    bundle=$(osascript -e "id of application id \"$app\"" 2>/dev/null || true)
+  fi
+  if [[ -z "$bundle" ]]; then
+    bundle=$(osascript -e "id of application \"$app\"" 2>/dev/null || true)
+  fi
+  if [[ -z "$bundle" ]]; then
+    echo "Can't find app: $app" >&2
+    exit 1
+  fi
+  if [[ "$bundle" == "com.focuslock.app" ]]; then
+    echo "Pick an app other than FocusLock" >&2
+    exit 1
+  fi
+  printf '%s' "$bundle"
+}
+
+# Normalise a domain identically to LockIn.normaliseDomain in src/LockIn.swift.
+# Prints the domain, or exits 1.
+normalise_domain() {
+  local s="${(L)1}"
+  s="${s##*://}"
+  s="${s%%[/?#]*}"
+  s="${s%%:*}"
+  if [[ "$s" == www.* ]]; then
+    s="${s#www.}"
+  fi
+  while [[ "$s" == *. ]]; do
+    s="${s%.}"
+  done
+  # Keep the regex in a variable: unquoted, zsh would turn \. into "any character"
+  local re='^[a-z0-9-]+(\.[a-z0-9-]+)+$'
+  if [[ ! "$s" =~ $re ]]; then
+    echo "Invalid website: $1" >&2
+    exit 1
+  fi
+  printf '%s' "$s"
 }
 
 cmd_pomodoro() {
-  local spec="${1:-25/5x4}"
+  local spec=""
+  if (( $# > 0 )) && [[ "$1" != --* ]]; then
+    spec="$1"
+    shift
+  fi
+  parse_lockin_opts "$@"
+  [[ -n "$spec" ]] || spec="25/5x4"
+
   local focus_part break_part rounds_part
   if [[ "$spec" =~ ^([^/x]+)(/([^x]+))?(x([0-9]+))?$ ]]; then
     focus_part="${match[1]}"
@@ -261,6 +492,10 @@ cmd_pomodoro() {
     echo "Pomodoro session must be 12h or less" >&2
     exit 1
   fi
+
+  # Validate lock-in options before writing anything.
+  check_lockin
+
   if is_locked; then
     echo "A lock is already active" >&2
     exit 1
@@ -274,22 +509,57 @@ cmd_pomodoro() {
   start=$(date +%s)
   end=$(( start + total ))
   printf '%s %s %s %s\n' "$focus" "$break" "$rounds" "$start" > "$POMODORO"
+  write_lockin
   printf '%s\n' "$end" > "$STATE"
   rm -f "$MSGROWID"
   load_agent
   printf 'Pomodoro: %d rounds of %s focus with %s breaks. Ends at %s\n' \
     "$rounds" "$(format_span "$focus")" "$(format_span "$break")" \
     "$(date -r "$end" '+%-I:%M %p')"
+  print_lockin
 }
 
 cmd_unlock() {
+  local was_locked=0
+  if is_locked; then
+    was_locked=1
+  fi
+  if (( was_locked )) && [[ -f "$HASH" ]]; then
+    local code=""
+    if (( $# > 0 )); then
+      code="$1"
+    else
+      if [[ ! -t 0 ]] && ! { true </dev/tty } 2>/dev/null; then
+        echo "Give the code: focuslock unlock CODE" >&2
+        exit 1
+      fi
+      printf 'Code: '
+      read -rs code </dev/tty
+      printf '\n'
+    fi
+    code="${code//[^0-9]/}"
+    local expected
+    expected=$(tr -d '[:space:]' < "$HASH" | tr '[:upper:]' '[:lower:]')
+    local got
+    got=$(printf %s "$code" | shasum -a 256 | cut -d' ' -f1)
+    if [[ "$got" != "$expected" ]]; then
+      sleep 2
+      echo "Wrong code" >&2
+      exit 1
+    fi
+  fi
   rm -f "$STATE"
   rm -f "$MSGROWID"
   rm -f "$POMODORO"
+  rm -f "$LOCKIN"
   launchctl bootout "gui/$UID/$LABEL" 2>/dev/null || true
   rm -f "$PLIST"
   pkill -x FocusLock 2>/dev/null || true
-  echo "Unlocked"
+  if (( was_locked )); then
+    echo "Unlocked"
+  else
+    echo "Not locked"
+  fi
 }
 
 cmd_status() {
@@ -321,16 +591,32 @@ cmd_status() {
         printf 'Pomodoro %s: %s, %d:%02d left (session ends %s)\n' \
           "$label" "$phase" $(( pleft / 60 )) $(( pleft % 60 )) \
           "$(date -r "$end" '+%-I:%M %p')"
+        if [[ -f "$LOCKIN" ]]; then
+          read_lockin_file
+          if (( ${#LI_BUNDLES} > 0 )); then
+            printf 'Focus locked to %s\n' "$(describe_lockin)"
+          fi
+        fi
         return
       fi
     fi
     printf 'Locked, %02d:%02d:%02d left\n' $(( left / 3600 )) $(( (left % 3600) / 60 )) $(( left % 60 ))
+    if [[ -f "$LOCKIN" ]]; then
+      read_lockin_file
+      if (( ${#LI_BUNDLES} > 0 )); then
+        printf 'Focus locked to %s\n' "$(describe_lockin)"
+      fi
+    fi
   else
     echo "Not locked"
   fi
 }
 
 cmd_passcode() {
+  if is_locked; then
+    echo "Can't change the code while a lock is running" >&2
+    exit 1
+  fi
   mkdir -p "$SUPPORT"
   local code
   # head closing the pipe early sends tr SIGPIPE; don't let pipefail treat that as an error
@@ -350,6 +636,10 @@ cmd_passcode() {
 }
 
 cmd_textphrase() {
+  if is_locked; then
+    echo "Can't change the text phrase while a lock is running" >&2
+    exit 1
+  fi
   if [[ "${1:-}" == "off" ]]; then
     rm -f "$TEXTPHRASE"
     echo "Text unlock disabled"
@@ -385,15 +675,9 @@ main() {
   local cmd="$1"
   shift
   case "$cmd" in
-    start)
-      if (( $# < 1 )); then usage; exit 1; fi
-      cmd_start "$1"
-      ;;
-    until)
-      if (( $# < 1 )); then usage; exit 1; fi
-      cmd_start_until "$*"
-      ;;
-    unlock) cmd_unlock ;;
+    start) cmd_start duration "$@" ;;
+    until) cmd_start time "$@" ;;
+    unlock) cmd_unlock "$@" ;;
     status) cmd_status ;;
     passcode) cmd_passcode ;;
     textphrase) cmd_textphrase "$@" ;;
@@ -402,7 +686,7 @@ main() {
     help|-h|--help) usage ;;
     *)
       if [[ "$cmd" =~ ^[0-9] ]]; then
-        cmd_start "$cmd"
+        cmd_start duration "$cmd" "$@"
       else
         usage
         exit 1

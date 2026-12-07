@@ -10,5 +10,5 @@
   <key>CFBundleVersion</key><string>1</string>
   <key>NSHumanReadableCopyright</key><string>Copyright © 2026 Slydog25. Free software under the GNU GPL v3.</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
-  <key>NSAppleEventsUsageDescription</key><string>FocusLock controls Spotify playback while your screen is locked.</string>
+  <key>NSAppleEventsUsageDescription</key><string>FocusLock controls Spotify while your screen is locked, and keeps your browser on the websites you chose during focus.</string>
 </dict></plist>

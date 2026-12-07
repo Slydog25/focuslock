@@ -649,6 +649,7 @@ final class ClickableContainer: NSView {
 // MARK: - Art background
 
 final class ArtBackgroundView: NSView {
+    let gradientLayer = CAGradientLayer()
     let artLayer = CALayer()
     let dimLayer = CALayer()
 
@@ -657,6 +658,15 @@ final class ArtBackgroundView: NSView {
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
         layer?.masksToBounds = true
+
+        gradientLayer.colors = [
+            NSColor(red: 0.10, green: 0.11, blue: 0.16, alpha: 1).cgColor,
+            NSColor(red: 0.02, green: 0.02, blue: 0.03, alpha: 1).cgColor
+        ]
+        gradientLayer.startPoint = CGPoint(x: 0.5, y: 1.0)
+        gradientLayer.endPoint = CGPoint(x: 0.5, y: 0.0)
+        gradientLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        gradientLayer.frame = bounds
 
         artLayer.contentsGravity = .resizeAspectFill
         artLayer.masksToBounds = true
@@ -668,6 +678,7 @@ final class ArtBackgroundView: NSView {
         dimLayer.frame = bounds
         dimLayer.isHidden = true
 
+        layer?.addSublayer(gradientLayer)
         layer?.addSublayer(artLayer)
         layer?.addSublayer(dimLayer)
     }
@@ -678,6 +689,7 @@ final class ArtBackgroundView: NSView {
         super.layout()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        gradientLayer.frame = bounds
         artLayer.frame = bounds
         dimLayer.frame = bounds
         CATransaction.commit()
@@ -725,10 +737,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     // Pomodoro
     var pomodoro: Pomodoro?
     var inBreak = false
-    var breakPanel: NSPanel?
-    var breakLabel: NSTextField?
-    var breakSubLabel: NSTextField?
     var focusTitleLabels: [NSTextField] = []
+
+    // Lock screen restyle
+    var lockStartedAt: Date?
+    var clockLabels: [NSTextField] = []
+    var progressFills: [NSLayoutConstraint] = []
+    var progressTracks: [NSView] = []
+    let progressTrackWidth: CGFloat = 320
+    var coverContainer: NSView?
+
+    // Session panel / lock-in
+    var sessionPanel: SessionPanel?
+    var lockIn: LockIn?
+    var inLockIn = false
+    var lastOpenAttempt = Date.distantPast
+    var siteCheckInFlight = false
+    var siteTimer: Timer?
+    var lastAllowedTab: (window: Int, tab: Int, url: String)?
+    var lastNewTabAt = Date.distantPast
+    var allowedAppName: String?
+    var allowedAppBundleID: String?
+    var lastAllowedApp: String?
+    // Apps lock-in hid, so they come back when focus ends
+    // Bundle ids of apps lock-in hid, saved to disk so a restarted or killed lock can still bring them back
+    var hiddenByLockIn: Set<String> = Set(
+        ((try? String(contentsOf: hiddenAppsFile, encoding: .utf8)) ?? "")
+            .split(whereSeparator: \.isNewline).map(String.init))
+    // Bundle ids of apps lock-in took out of full screen, saved so they can be put back afterwards
+    var fullScreenedByLockIn: Set<String> = Set(
+        ((try? String(contentsOf: fullScreenAppsFile, encoding: .utf8)) ?? "")
+            .split(whereSeparator: \.isNewline).map(String.init))
+    var fullScreenExitInProgress = false
+    var fullScreenExitGeneration = 0
+    var fullScreenRetried = false
+    var needsWindowMenu: Set<pid_t> = []
+    var exitMethodByPID: [pid_t: String] = [:]
+    var termSource: DispatchSourceSignal?
 
     // Battery
     var batteryImageViews: [NSImageView] = []
@@ -753,20 +798,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
         ensureSupportDir()
         guard let end = readEndTime(), end > Date() else {
-            cleanupAndExit()
+            cleanupAndExit(reopenLauncher: false)   // a lock that ran out while the Mac was off
         }
         endTime = end
 
-        buildWindows()
-        applyKiosk()
-        mainWindow?.makeKeyAndOrderFront(nil)
-        if let field = passField {
-            mainWindow?.makeFirstResponder(field)
+        lockIn = LockIn.load()
+        if lockIn == nil {
+            buildWindows()
+            applyKiosk()
+            mainWindow?.makeKeyAndOrderFront(nil)
+            if let field = passField {
+                mainWindow?.makeFirstResponder(field)
+            }
         }
         tick()
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
                                                name: NSApplication.didChangeScreenParametersNotification,
                                                object: nil)
+        // `focuslock unlock` and launchctl end the lock with SIGTERM: bring hidden apps back first,
+        // then die by the signal as before (so launchd still restarts a lock that's killed by hand)
+        signal(SIGTERM, SIG_IGN)
+        let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        term.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                // Stop enforcing first, or the next tick re-hides what's being restored
+                self.timer?.invalidate()
+                self.stopSiteTimer()
+                self.inLockIn = false
+                self.fullScreenExitGeneration += 1
+                self.fullScreenExitInProgress = false
+                self.restoreAppsAfterLockIn()
+            }
+            // Give the unhide requests a moment to reach the apps before dying
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                signal(SIGTERM, SIG_DFL)
+                raise(SIGTERM)
+            }
+        }
+        term.resume()
+        termSource = term
+
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(activeAppChanged(_:)),
+            name: NSWorkspace.didActivateApplicationNotification, object: nil)
 
         timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.tick() }
@@ -818,7 +893,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        if !inBreak { applyKiosk() }
+        // During a break or lock-in the app also becomes active just from clicking the panel, so the
+        // code box only opens on a real reopen (applicationShouldHandleReopen) or the Unlock button.
+        if !inBreak && !inLockIn {
+            applyKiosk()
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if inBreak || inLockIn {
+            sessionPanel?.revealCodeEntry()
+        }
+        return false
+    }
+
+    @objc func activeAppChanged(_ notification: Notification) {
+        Task { @MainActor in
+            if self.inLockIn, let li = self.lockIn {
+                if let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+                   li.allowsApp(front) {
+                    self.lastAllowedApp = front
+                }
+                self.enforceLockIn(li)
+            }
+        }
+    }
+
+    /// The allowed app to focus: the last allowed app the user was in if it's still allowed,
+    /// else the primary app.
+    func focusApp(_ li: LockIn) -> String {
+        if let last = lastAllowedApp, li.apps.contains(last) { return last }
+        return li.primaryApp
     }
 
     func applyKiosk() {
@@ -842,20 +947,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         return Date(timeIntervalSince1970: secs)
     }
 
-    func cleanupAndExit() -> Never {
+    func cleanupAndExit(reopenLauncher: Bool = true) -> Never {
+        fullScreenExitGeneration += 1
+        fullScreenExitInProgress = false
+        stopSiteTimer()
         textWatcher?.stop()
         try? FileManager.default.removeItem(at: stateFile)
         try? FileManager.default.removeItem(at: pomodoroFile)
+        try? FileManager.default.removeItem(at: lockInFile)
+        if !hiddenByLockIn.isEmpty || !fullScreenedByLockIn.isEmpty {
+            restoreAppsAfterLockIn()
+            usleep(300_000)   // let the unhide requests reach the apps before exiting
+        }
         try? FileManager.default.removeItem(at: msgRowIDFile)
         try? FileManager.default.removeItem(at: agentPlist)
+        if reopenLauncher { openLauncher() }
         allowQuit = true
         exit(0)
+    }
+
+    /// Brings the launcher window back once the lock is over, so the app doesn't seem to just quit.
+    /// This process is the same app, so `open` needs -n to start a second copy (as the launcher).
+    func openLauncher() {
+        let me = ProcessInfo.processInfo.processIdentifier
+        if let launcher = NSWorkspace.shared.runningApplications.first(where: {
+            $0.bundleIdentifier == Bundle.main.bundleIdentifier && $0.processIdentifier != me
+        }) {
+            launcher.activate()
+            return
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = ["-n", Bundle.main.bundlePath]
+        try? proc.run()
+        proc.waitUntilExit()   // `open` returns once the launch is handed off
     }
 
     // MARK: Windows
 
     @objc func screensChanged() {
-        if inBreak { return }   // exitBreak() rebuilds the windows for the new screens
+        if inBreak || inLockIn { return }   // exitBreak() rebuilds the windows for the new screens
         buildWindows()
     }
 
@@ -869,9 +1000,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         dimLayers.removeAll()
         batteryImageViews.removeAll()
         batteryLabels.removeAll()
+        clockLabels.removeAll()
+        progressFills.removeAll()
+        progressTracks.removeAll()
         coverView = nil
+        coverContainer = nil
         mainWindow = nil
         playPauseButton = nil
+
+        _ = lockStartDate()
 
         let uiScreen = NSScreen.screens.first
         for screen in NSScreen.screens {
@@ -913,6 +1050,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         artLayers.append(art.artLayer)
         dimLayers.append(art.dimLayer)
 
+        // Current time, top-left (mirrors the battery)
+        let clockLabel = makeLabel("", size: 15, color: NSColor.white.withAlphaComponent(0.85))
+        clockLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 15, weight: .medium)
+        applyShadow(clockLabel)
+        clockLabel.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(clockLabel)
+        NSLayoutConstraint.activate([
+            clockLabel.topAnchor.constraint(equalTo: root.topAnchor, constant: safeTop > 0 ? safeTop + 14 : 28),
+            clockLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 28)
+        ])
+        clockLabels.append(clockLabel)
+
         // Battery indicator, top-right
         let batteryStack = NSStackView()
         batteryStack.orientation = .horizontal
@@ -952,8 +1101,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         }
 
         func makeCountdown(into stack: NSStackView) -> NSTextField {
-            let countdown = makeLabel("00:00:00", size: 96, color: .white)
-            countdown.font = NSFont.monospacedDigitSystemFont(ofSize: 96, weight: .light)
+            let countdown = makeLabel("00:00", size: 104, color: .white)
+            countdown.font = NSFont.monospacedDigitSystemFont(ofSize: 104, weight: .thin)
             applyShadow(countdown)
             countdown.toolTip = "Click to switch between countdown and clock"
             let countdownContainer = ClickableContainer()
@@ -970,11 +1119,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             stack.addArrangedSubview(countdownContainer)
             countdownLabels.append(countdown)
 
+            // Progress bar under the countdown
+            let track = NSView()
+            track.translatesAutoresizingMaskIntoConstraints = false
+            track.wantsLayer = true
+            track.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.15).cgColor
+            track.layer?.cornerRadius = 2
+            track.layer?.masksToBounds = true
+            track.widthAnchor.constraint(equalToConstant: progressTrackWidth).isActive = true
+            track.heightAnchor.constraint(equalToConstant: 4).isActive = true
+
+            let fill = NSView()
+            fill.translatesAutoresizingMaskIntoConstraints = false
+            fill.wantsLayer = true
+            fill.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.85).cgColor
+            fill.layer?.cornerRadius = 2
+            track.addSubview(fill)
+            let fillWidth = fill.widthAnchor.constraint(equalToConstant: 0)
+            fillWidth.isActive = true
+            NSLayoutConstraint.activate([
+                fill.leadingAnchor.constraint(equalTo: track.leadingAnchor),
+                fill.topAnchor.constraint(equalTo: track.topAnchor),
+                fill.bottomAnchor.constraint(equalTo: track.bottomAnchor)
+            ])
+            progressFills.append(fillWidth)
+            progressTracks.append(track)
+            stack.addArrangedSubview(track)
+            stack.setCustomSpacing(18, after: countdownContainer)
+
             let unlockNote = makeLabel("", size: 17, color: NSColor.white.withAlphaComponent(0.7))
             applyShadow(unlockNote)
             stack.addArrangedSubview(unlockNote)
             unlockNoteLabels.append(unlockNote)
-            stack.setCustomSpacing(0, after: countdownContainer)
+            stack.setCustomSpacing(0, after: track)
             return countdown
         }
 
@@ -986,11 +1163,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             let header = column(4)
             header.topAnchor.constraint(equalTo: root.topAnchor, constant: safeTop + 76).isActive = true
 
-            let focusLabel = makeLabel("", size: 13, color: .white)
-            focusLabel.attributedStringValue = NSAttributedString(string: "FOCUS MODE", attributes: [
-                .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-                .foregroundColor: NSColor.white.withAlphaComponent(0.6),
-                .kern: 2.5])
+            let focusLabel = makeLabel("", size: 15, color: NSColor.white.withAlphaComponent(0.65))
+            focusLabel.font = NSFont.systemFont(ofSize: 15, weight: .medium)
+            focusLabel.textColor = NSColor.white.withAlphaComponent(0.65)
             applyShadow(focusLabel)
             header.addArrangedSubview(focusLabel)
             focusTitleLabels.append(focusLabel)
@@ -1000,13 +1175,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             let bottom = column(10)
             bottom.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -44).isActive = true
 
-            let emergency = makeLabel("Emergency unlock", size: 13, color: NSColor.white.withAlphaComponent(0.55))
+            let emergency = makeLabel("Emergency unlock", size: 12, color: NSColor.white.withAlphaComponent(0.45))
             bottom.addArrangedSubview(emergency)
 
             let fieldContainer = NSView()
             fieldContainer.translatesAutoresizingMaskIntoConstraints = false
-            fieldContainer.widthAnchor.constraint(equalToConstant: 440).isActive = true
-            fieldContainer.heightAnchor.constraint(equalToConstant: 44).isActive = true
+            fieldContainer.widthAnchor.constraint(equalToConstant: 400).isActive = true
+            fieldContainer.heightAnchor.constraint(equalToConstant: 40).isActive = true
 
             let field = PaddedTextField()
             field.font = NSFont.monospacedSystemFont(ofSize: 17, weight: .regular)
@@ -1020,10 +1195,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             field.cell?.isScrollable = true
             field.cell?.wraps = false
             field.cell?.usesSingleLineMode = true
-            field.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
-            field.layer?.cornerRadius = 22
+            field.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+            field.layer?.cornerRadius = 20
             field.layer?.borderWidth = 1
-            field.layer?.borderColor = NSColor.white.withAlphaComponent(0.15).cgColor
+            field.layer?.borderColor = NSColor.white.withAlphaComponent(0.12).cgColor
             field.placeholderAttributedString = NSAttributedString(
                 string: "40-digit code",
                 attributes: [.foregroundColor: NSColor.white.withAlphaComponent(0.35),
@@ -1091,34 +1266,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 player.bottomAnchor.constraint(lessThanOrEqualTo: bottom.topAnchor, constant: -28)
             ])
 
+            let coverContainer = NSView()
+            coverContainer.translatesAutoresizingMaskIntoConstraints = false
+            coverContainer.wantsLayer = true
+            coverContainer.layer?.masksToBounds = false
+            coverContainer.layer?.shadowColor = NSColor.black.cgColor
+            coverContainer.layer?.shadowOpacity = 0.5
+            coverContainer.layer?.shadowRadius = 24
+            coverContainer.layer?.shadowOffset = CGSize(width: 0, height: -8)
+            let coverSide = coverContainer.widthAnchor.constraint(equalToConstant: 260)
+            coverSide.priority = .init(740)   // may shrink on short screens
+            coverSide.isActive = true
+            coverContainer.widthAnchor.constraint(greaterThanOrEqualToConstant: 150).isActive = true
+            // Never let a big artwork's own pixel size push the layout (it stretched the window)
+            coverContainer.widthAnchor.constraint(lessThanOrEqualToConstant: 260).isActive = true
+            for o in [NSLayoutConstraint.Orientation.horizontal, .vertical] {
+                coverContainer.setContentCompressionResistancePriority(.init(100), for: o)
+                coverContainer.setContentHuggingPriority(.init(100), for: o)
+            }
+            coverContainer.heightAnchor.constraint(equalTo: coverContainer.widthAnchor).isActive = true
+            coverContainer.isHidden = true
+            self.coverContainer = coverContainer
+
             let cover = NSImageView()
             cover.focusRingType = .none
             cover.imageFrameStyle = .none
             cover.isEditable = false
             cover.refusesFirstResponder = true
             cover.translatesAutoresizingMaskIntoConstraints = false
-            let coverSide = cover.widthAnchor.constraint(equalToConstant: 240)
-            coverSide.priority = .init(740)   // may shrink on short screens
-            coverSide.isActive = true
-            cover.widthAnchor.constraint(greaterThanOrEqualToConstant: 150).isActive = true
-            // Never let a big artwork's own pixel size push the layout (it stretched the window)
-            cover.widthAnchor.constraint(lessThanOrEqualToConstant: 240).isActive = true
-            for o in [NSLayoutConstraint.Orientation.horizontal, .vertical] {
-                cover.setContentCompressionResistancePriority(.init(100), for: o)
-                cover.setContentHuggingPriority(.init(100), for: o)
-            }
-            cover.heightAnchor.constraint(equalTo: cover.widthAnchor).isActive = true
             cover.imageScaling = .scaleProportionallyUpOrDown
             cover.wantsLayer = true
-            cover.layer?.cornerRadius = 14
+            cover.layer?.cornerRadius = 16
             cover.layer?.masksToBounds = true
             cover.isHidden = true
             coverView = cover
-            player.addArrangedSubview(cover)
-            player.setCustomSpacing(24, after: cover)
+            coverContainer.addSubview(cover)
+            NSLayoutConstraint.activate([
+                cover.leadingAnchor.constraint(equalTo: coverContainer.leadingAnchor),
+                cover.trailingAnchor.constraint(equalTo: coverContainer.trailingAnchor),
+                cover.topAnchor.constraint(equalTo: coverContainer.topAnchor),
+                cover.bottomAnchor.constraint(equalTo: coverContainer.bottomAnchor)
+            ])
+            player.addArrangedSubview(coverContainer)
+            player.setCustomSpacing(24, after: coverContainer)
 
-            trackLabel = makeLabel("Spotify isn't open", size: 22, color: .white)
-            trackLabel.font = NSFont.systemFont(ofSize: 22, weight: .medium)
+            trackLabel = makeLabel("Spotify isn't open", size: 20, color: .white)
+            trackLabel.font = NSFont.systemFont(ofSize: 20, weight: .semibold)
+            trackLabel.maximumNumberOfLines = 2
+            trackLabel.lineBreakMode = .byWordWrapping
+            trackLabel.alignment = .center
+            trackLabel.preferredMaxLayoutWidth = 420
             applyShadow(trackLabel)
             player.addArrangedSubview(trackLabel)
             player.setCustomSpacing(26, after: trackLabel)
@@ -1236,20 +1433,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         }
 
         pomodoro = Pomodoro.load()
+        lockIn = LockIn.load()
+        var phase: (isBreak: Bool, round: Int, phaseEnd: Date)? = nil
         if let session = pomodoro {
-            let phase = session.phase(at: Date())
-            if phase.isBreak && !inBreak {
-                enterBreak()
-            } else if !phase.isBreak && inBreak {
-                exitBreak()
-            }
-            if inBreak {
-                updateBreakPanel(session: session, phase: phase)
+            let p = session.phase(at: Date())
+            phase = p
+            if p.isBreak {
+                if !inBreak { enterBreak() }
+                updateSessionPanel(session: session, phase: p)
                 return
             }
+            if inBreak { exitBreak() }
         } else if inBreak {
             exitBreak()
         }
+        if let li = lockIn {
+            if !inLockIn { enterLockIn() }
+            enforceLockIn(li)
+            updateSessionPanel(session: pomodoro, phase: phase)
+            return
+        }
+        if inLockIn { leaveLockIn() }
 
         // A full-screen app can pull the user onto a Space the lock windows are not on; recreate them there
         if let mw = mainWindow, !mw.isOnActiveSpace { buildWindows() }
@@ -1263,102 +1467,796 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         updateCountdown()
     }
 
-    // MARK: Pomodoro break
+    // MARK: Pomodoro break / lock-in
+
+    func makeSessionPanel() -> SessionPanel {
+        if let panel = sessionPanel { return panel }
+        let panel = SessionPanel(
+            onSubmitCode: { [weak self] code in
+                guard let self = self else { return false }
+                if self.passcodeMatches(code) {
+                    self.cleanupAndExit()
+                }
+                return false
+            },
+            onPrevious: { [weak self] in
+                self?.spotify("tell application \"Spotify\" to previous track")
+            },
+            onPlayPause: { [weak self] in self?.togglePlayPause() },
+            onNext: { [weak self] in
+                self?.spotify("tell application \"Spotify\" to next track")
+            },
+            onOpenSpotify: { [weak self] in self?.openSpotify() }
+        )
+        sessionPanel = panel
+        panel.setArtwork(currentArt)
+        return panel
+    }
+
+    /// When the lock started: the state file's modification date (written by the CLI at start).
+    func lockStartDate() -> Date {
+        if let d = lockStartedAt { return d }
+        let d = ((try? FileManager.default.attributesOfItem(atPath: stateFile.path))?[.modificationDate] as? Date) ?? Date()
+        lockStartedAt = d
+        return d
+    }
 
     func enterBreak() {
+        fullScreenExitGeneration += 1
+        fullScreenExitInProgress = false
+        stopSiteTimer()
         inBreak = true
+        inLockIn = false
+        restoreAppsAfterLockIn()
         for w in windows { w.orderOut(nil) }
         NSApp.presentationOptions = []
         NSSound(named: "Glass")?.play()
-        showBreakPanel()
-        NSApp.deactivate()   // give the keyboard back to whatever app is underneath
+        _ = makeSessionPanel()
+        if NSApp.isActive { NSApp.deactivate() }
     }
 
     func exitBreak() {
         inBreak = false
-        breakPanel?.orderOut(nil)
-        breakPanel?.close()
-        breakPanel = nil
-        breakLabel = nil
-        breakSubLabel = nil
+        sessionPanel?.hideCodeEntry()
         NSSound(named: "Glass")?.play()
+        if lockIn != nil {
+            enterLockIn()
+        } else {
+            sessionPanel?.hide()
+            buildWindows()
+            applyKiosk()
+            NSApp.activate(ignoringOtherApps: true)
+            mainWindow?.makeKeyAndOrderFront(nil)
+            if let field = passField {
+                mainWindow?.makeFirstResponder(field)
+            }
+        }
+    }
+
+    func enterLockIn() {
+        inLockIn = true
+        flLog("enterLockIn apps=\(lockIn?.apps.joined(separator: ",") ?? "-") sites=\(lockIn?.domains.joined(separator: ",") ?? "-") trusted=\(FullScreenControl.isTrusted)")
+        for w in windows { w.orderOut(nil) }
+        NSApp.presentationOptions = []
+        _ = makeSessionPanel()
+        lastOpenAttempt = .distantPast
+        if NSApp.isActive { NSApp.deactivate() }
+        startSiteTimer()
+        if let li = lockIn {
+            startFullScreenExit(li)
+        }
+    }
+
+    /// Takes other full-screen windows out of full screen where macOS allows it, so there are fewer
+    /// Spaces to swipe to. First a direct pass sets each window through Accessibility (works across
+    /// Spaces); then, for any window still full screen, jump to its Space and exit it there.
+    /// In website mode the browser's own extra full-screen windows go too, since they may show other sites.
+    func startFullScreenExit(_ li: LockIn) {
+        guard FullScreenControl.isTrusted else {
+            flLog("fullscreen: not trusted")
+            return
+        }
+        let me = ProcessInfo.processInfo.processIdentifier
+        let allowedPIDs = Set(NSWorkspace.shared.runningApplications
+            .filter { li.allowsApp($0.bundleIdentifier) }.map(\.processIdentifier))
+        let targets = Array(FullScreenControl.fullScreenWindows()
+            .filter { w in
+                guard w.pid != me else { return false }
+                guard allowedPIDs.contains(w.pid) else { return true }
+                // Keep an allowed app's window in full screen unless its sites are restricted
+                let bid = NSRunningApplication(processIdentifier: w.pid)?.bundleIdentifier ?? ""
+                return li.restrictsSites(bid)
+            }
+            .prefix(12))
+        flLog("fullscreen windows: " + targets.map {
+            "\(NSRunningApplication(processIdentifier: $0.pid)?.bundleIdentifier ?? String($0.pid))#\($0.windowID)"
+        }.joined(separator: ","))
+        guard !targets.isEmpty else { return }
+
+        // Hide everything that has no full-screen window right away, so only those take time
+        let fullScreenPIDs = Set(targets.map(\.pid))
+        for app in NSWorkspace.shared.runningApplications
+        where app.activationPolicy == .regular && app.processIdentifier != me
+            && !allowedPIDs.contains(app.processIdentifier) && !fullScreenPIDs.contains(app.processIdentifier) {
+            app.hide()
+            if let id = app.bundleIdentifier, !hiddenByLockIn.contains(id) {
+                hiddenByLockIn.insert(id)
+            }
+        }
+        try? hiddenByLockIn.sorted().joined(separator: "\n")
+            .write(to: hiddenAppsFile, atomically: true, encoding: .utf8)
+
+        fullScreenExitInProgress = true
+        fullScreenExitGeneration += 1
+        let gen = fullScreenExitGeneration
+        fullScreenRetried = false
+        needsWindowMenu = []
+        exitMethodByPID = [:]
+
+        // Safety net: never leave the flag stuck if the sequence stalls
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                if self.fullScreenExitGeneration == gen && self.fullScreenExitInProgress {
+                    flLog("fullscreen: timed out, cancelling")
+                    self.fullScreenExitGeneration += 1   // stops the remaining steps
+                    self.fullScreenExitInProgress = false
+                }
+            }
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            // Look up every app's windows at once
+            let groups = Array(Dictionary(grouping: targets, by: \.pid))
+            var found = [[UInt32: AXUIElement]](repeating: [:], count: groups.count)
+            let lock = NSLock()
+            DispatchQueue.concurrentPerform(iterations: groups.count) { i in
+                let r = FullScreenControl.windowElements(pid: groups[i].key, wanted: Set(groups[i].value.map(\.windowID)))
+                lock.lock(); found[i] = r; lock.unlock()
+            }
+            var elements: [UInt32: AXUIElement] = [:]
+            for r in found { elements.merge(r) { a, _ in a } }
+            var direct: [UInt32] = []
+            for w in targets {
+                if let el = elements[w.windowID], FullScreenControl.setFullScreen(el, false) {
+                    direct.append(w.windowID)
+                    usleep(80_000)   // a short gap; back-to-back requests sometimes get dropped
+                }
+            }
+            // Wait only as long as the exits are still happening: stop when every requested window is
+            // out, or nothing has changed for 0.5 s (max 1.6 s)
+            let start = Date()
+            var lastChange = Date()
+            var lastCount = -1
+            while Date().timeIntervalSince(start) < 1.6 {
+                let full = Set(FullScreenControl.fullScreenWindows().map(\.windowID))
+                let pending = direct.filter { full.contains($0) }.count
+                if pending == 0 { break }
+                if pending != lastCount { lastCount = pending; lastChange = Date() }
+                if Date().timeIntervalSince(lastChange) > 0.5 && Date().timeIntervalSince(start) > 0.8 { break }
+                usleep(100_000)
+            }
+            let still = Set(FullScreenControl.fullScreenWindows().map(\.windowID))
+            let leftover = targets.filter { still.contains($0.windowID) }
+            let exited = targets.filter { !still.contains($0.windowID) }
+            let els = elements
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self = self else { return }
+                    flLog("fullscreen: element found for \(els.count)/\(targets.count), direct exit \(direct.count), still full screen \(leftover.count)")
+                    for w in exited { self.recordFullScreened(w) }
+                    guard self.inLockIn, gen == self.fullScreenExitGeneration else { return }
+                    // Windows still full screen: jump to each one's Space and exit it there
+                    self.visitFullScreenWindows(0, wins: leftover, elements: els, li: li, gen: gen)
+                }
+            }
+        }
+    }
+
+    /// Polls `condition` every 0.1 s on the main queue until it holds or `timeout` passes, then calls
+    /// `then` with the result. Does nothing (and clears the in-progress flag) if the lock ended or a
+    /// newer full-screen pass started.
+    private func waitUntil(_ condition: @escaping () -> Bool, timeout: TimeInterval, gen: Int,
+                           then: @escaping (Bool) -> Void) {
+        poll(condition, deadline: Date().addingTimeInterval(timeout), gen: gen, then: then)
+    }
+
+    private func poll(_ condition: @escaping () -> Bool, deadline: Date, gen: Int,
+                      then: @escaping (Bool) -> Void) {
+        guard inLockIn, gen == fullScreenExitGeneration else {
+            fullScreenExitInProgress = false
+            return
+        }
+        if condition() {
+            then(true)
+        } else if Date() >= deadline {
+            then(false)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                MainActor.assumeIsolated { self?.poll(condition, deadline: deadline, gen: gen, then: then) }
+            }
+        }
+    }
+
+    /// Visits each still-full-screen window in turn: brings it to the front (landing on its Space),
+    /// waits for the Space switch to finish, then takes it out of full screen. Finishes by resuming
+    /// enforcement.
+    private func visitFullScreenWindows(_ index: Int, wins: [FullScreenControl.FSWindow],
+                                        elements: [UInt32: AXUIElement], li: LockIn, gen: Int) {
+        guard inLockIn, gen == fullScreenExitGeneration else {
+            fullScreenExitInProgress = false
+            return
+        }
+        guard index < wins.count else {
+            // One more pass for windows that didn't switch or exit the first time (timing is flaky
+            // right after another window's animation)
+            let still = Set(FullScreenControl.fullScreenWindows().map(\.windowID))
+            let retry = wins.filter { still.contains($0.windowID) }
+            if !retry.isEmpty && !fullScreenRetried {
+                fullScreenRetried = true
+                flLog("fullscreen: retrying \(retry.count)")
+                visitFullScreenWindows(0, wins: retry, elements: elements, li: li, gen: gen)
+                return
+            }
+            fullScreenExitInProgress = false
+            lastOpenAttempt = .distantPast
+            enforceLockIn(li)
+            return
+        }
+        let w = wins[index]
+        guard let app = NSRunningApplication(processIdentifier: w.pid), !app.isTerminated else {
+            visitFullScreenWindows(index + 1, wins: wins, elements: elements, li: li, gen: gen)
+            return
+        }
+        app.unhide()
+        // An app that needed its Window menu for one window will need it for the next one too
+        let useMenuFirst = needsWindowMenu.contains(w.pid)
+        let focused: Bool
+        if useMenuFirst, let el = elements[w.windowID],
+           FullScreenControl.focusViaWindowMenu(pid: w.pid, window: el)
+            || FullScreenControl.focusViaWindowMenuCycling(pid: w.pid, spaceID: w.spaceID) {
+            focused = true
+        } else {
+            focused = FullScreenControl.focusWindow(pid: w.pid, windowID: w.windowID,
+                                                    element: elements[w.windowID])
+        }
+
+        // Wait for the Space switch to land, then a little longer for the animation to settle
+        let switched: () -> Bool = w.spaceID == 0
+            ? { false }
+            : { FullScreenControl.activeSpaceID() == w.spaceID }
+        let switchTimeout: TimeInterval = w.spaceID == 0 ? 0.8 : (useMenuFirst ? 1.5 : 0.8)
+        waitUntil(switched, timeout: switchTimeout, gen: gen) { [weak self] landedFirst in
+            guard let self = self, self.inLockIn, gen == self.fullScreenExitGeneration else { return }
+            if !landedFirst && w.spaceID != 0 {
+                // Didn't land on the window's Space: ask once more, now that earlier animations are done
+                // Didn't switch: pick the window from the app's Window menu instead
+                if let el = elements[w.windowID],
+                   FullScreenControl.focusViaWindowMenu(pid: w.pid, window: el)
+                    || FullScreenControl.focusViaWindowMenuCycling(pid: w.pid, spaceID: w.spaceID) {
+                    self.needsWindowMenu.insert(w.pid)
+                    flLog("fullscreen: switching via Window menu for #\(w.windowID)")
+                } else {
+                    _ = FullScreenControl.focusWindow(pid: w.pid, windowID: w.windowID, element: elements[w.windowID])
+                    app.activate()
+                }
+                self.waitUntil(switched, timeout: 1.5, gen: gen) { [weak self] landed in
+                    guard let self = self, self.inLockIn, gen == self.fullScreenExitGeneration else { return }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                        MainActor.assumeIsolated {
+                            guard let self = self, self.inLockIn, gen == self.fullScreenExitGeneration else { return }
+                            self.tryExitFullScreen(w, app: app, focused: focused, switched: landed,
+                                                   li: li, gen: gen, index: index, wins: wins, elements: elements)
+                        }
+                    }
+                }
+                return
+            }
+            let landed = landedFirst
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self = self, self.inLockIn, gen == self.fullScreenExitGeneration else { return }
+                    self.tryExitFullScreen(w, app: app, focused: focused, switched: landed,
+                                           li: li, gen: gen, index: index, wins: wins, elements: elements)
+                }
+            }
+        }
+    }
+
+    /// Tries the exit methods in order (Accessibility, menu item, keyboard shortcut), stopping at the
+    /// first that takes the window out of full screen, then moves on to the next window.
+    private func tryExitFullScreen(_ w: FullScreenControl.FSWindow, app: NSRunningApplication,
+                                   focused: Bool, switched: Bool, li: LockIn, gen: Int, index: Int,
+                                   wins: [FullScreenControl.FSWindow], elements: [UInt32: AXUIElement]) {
+        let exited: () -> Bool = { !FullScreenControl.isWindowFullScreen(w.windowID) }
+        var methods: [String] = ["ax", "menu", "keys"]
+        if let worked = exitMethodByPID[w.pid], let i = methods.firstIndex(of: worked) {
+            methods.remove(at: i)
+            methods.insert(worked, at: 0)
+        }
+        func attempt(_ i: Int) {
+            guard inLockIn, gen == fullScreenExitGeneration else {
+                fullScreenExitInProgress = false
+                return
+            }
+            guard i < methods.count else {
+                flLog("fullscreen visit \(app.bundleIdentifier ?? String(w.pid))#\(w.windowID) focused=\(focused) switched=\(switched) method=none")
+                visitFullScreenWindows(index + 1, wins: wins, elements: elements, li: li, gen: gen)
+                return
+            }
+            let method = methods[i]
+            var sent = false
+            switch method {
+            case "ax":
+                // Re-fetch: the element captured before the Space switch can be stale
+                if let el = FullScreenControl.windowElements(pid: w.pid, wanted: [w.windowID])[w.windowID] {
+                    sent = FullScreenControl.setFullScreen(el, false)
+                }
+            case "menu":
+                // Only when the target is the app's focused window, or the menu would toggle another one
+                if FullScreenControl.focusedWindowIs(pid: w.pid, windowID: w.windowID) {
+                    sent = FullScreenControl.exitViaMenu(pid: w.pid)
+                }
+            case "keys":
+                // Never send the shortcut to another app or another window
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid,
+                   FullScreenControl.focusedWindowIs(pid: w.pid, windowID: w.windowID) {
+                    FullScreenControl.sendToggleFullScreenShortcut()
+                    sent = true
+                }
+            default:
+                break
+            }
+            guard sent else {
+                attempt(i + 1)
+                return
+            }
+            // An exit that's going to happen starts within a moment; the poll returns as soon as it's done
+            waitUntil(exited, timeout: 1.0, gen: gen) { [weak self] ok in
+                guard let self = self, self.inLockIn, gen == self.fullScreenExitGeneration else { return }
+                if ok {
+                    self.exitMethodByPID[w.pid] = method
+                    flLog("fullscreen visit \(app.bundleIdentifier ?? String(w.pid))#\(w.windowID) focused=\(focused) switched=\(switched) method=\(method)")
+                    self.recordFullScreened(w)
+                    self.visitFullScreenWindows(index + 1, wins: wins, elements: elements, li: li, gen: gen)
+                } else {
+                    attempt(i + 1)
+                }
+            }
+        }
+        attempt(0)
+    }
+
+    private func recordFullScreened(_ w: FullScreenControl.FSWindow) {
+        guard let id = NSRunningApplication(processIdentifier: w.pid)?.bundleIdentifier else { return }
+        fullScreenedByLockIn.insert("\(id) \(w.windowID)")
+        saveFullScreened()
+    }
+
+    func saveFullScreened() {
+        try? fullScreenedByLockIn.sorted().joined(separator: "\n")
+            .write(to: fullScreenAppsFile, atomically: true, encoding: .utf8)
+    }
+
+    /// Blocking poll every 50 ms (used while restoring, when nothing else needs the main thread)
+    private func blockUntil(_ timeout: TimeInterval, _ condition: () -> Bool) -> Bool {
+        let end = Date().addingTimeInterval(timeout)
+        while Date() < end {
+            if condition() { return true }
+            usleep(50_000)
+        }
+        return condition()
+    }
+
+    func restoreAppsAfterLockIn() {
+        guard !hiddenByLockIn.isEmpty || !fullScreenedByLockIn.isEmpty else { return }
+        // isHidden isn't always accurate (full-screen apps), and unhiding a visible app does nothing
+        for app in NSWorkspace.shared.runningApplications
+        where hiddenByLockIn.contains(app.bundleIdentifier ?? "") {
+            app.unhide()
+        }
+        hiddenByLockIn.removeAll()
+        try? FileManager.default.removeItem(at: hiddenAppsFile)
+
+        if !fullScreenedByLockIn.isEmpty {
+            usleep(400_000)   // let the unhidden apps become visible before going full screen
+            var wanted: [String: Set<UInt32>] = [:]
+            for entry in fullScreenedByLockIn {
+                let parts = entry.split(separator: " ")
+                guard let first = parts.first else { continue }
+                let wid = parts.count > 1 ? UInt32(parts[1]) : nil
+                wanted[String(first), default: []].formUnion(wid.map { [$0] } ?? [])
+            }
+            // Find every window and read its title first, while they're all on this desktop: once a
+            // window goes full screen onto its own desktop, the others' titles can't be read any more
+            var plan: [(app: NSRunningApplication, id: String, elements: [UInt32: AXUIElement])] = []
+            var titles: [UInt32: String] = [:]
+            for app in NSWorkspace.shared.runningApplications {
+                guard let id = app.bundleIdentifier, let wids = wanted[id] else { continue }
+                if wids.isEmpty {
+                    FullScreenControl.enterFullScreen(pid: app.processIdentifier)
+                    continue
+                }
+                let elements = FullScreenControl.windowElementsFast(pid: app.processIdentifier, wanted: wids)
+                for (wid, el) in elements {
+                    var v: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(el, kAXTitleAttribute as CFString, &v) == .success,
+                       let t = v as? String, !t.isEmpty { titles[wid] = t }
+                }
+                plan.append((app, id, elements))
+            }
+            for (app, id, elements) in plan {
+                let pid = app.processIdentifier
+                for (wid, el) in elements {
+                    // The window server's answer; AXFullScreen on a remote element can lag or stay stale
+                    let isFull = { FullScreenControl.isWindowFullScreen(wid) || FullScreenControl.isFullScreen(el) }
+                    if isFull() { continue }
+                    let t0 = Date()
+                    FullScreenControl.setFullScreen(el, true)
+                    var ok = blockUntil(0.6, isFull)
+                    var method = "ax"
+                    if !ok {
+                        // Background apps often ignore it (Preview, Qt apps, windows on another desktop):
+                        // bring that window to the front first, then try AX, the app's menu, then the keys
+                        // In front, focused, and its desktop done switching in (requests sent mid-switch get lost)
+                        let inFront = {
+                            FullScreenControl.isFrontmost(pid: pid)
+                                && FullScreenControl.focusedWindowIs(pid: pid, windowID: wid)
+                                && FullScreenControl.isWindowOnScreen(wid)
+                        }
+                        _ = FullScreenControl.focusWindow(pid: pid, windowID: wid, element: el)
+                        var focused = blockUntil(0.8, inFront)
+                        // SkyLight doesn't switch desktops for some apps (Preview); choosing the window from
+                        // its Window menu does, and then SkyLight can bring the app forward
+                        if !focused {
+                            let pressed = titles[wid].map { FullScreenControl.focusViaWindowMenu(pid: pid, title: $0) }
+                                ?? FullScreenControl.focusViaWindowMenu(pid: pid, window: el)
+                            // Leaving another full-screen desktop takes a moment; keep asking until it's in front
+                            for _ in 0..<(pressed ? 5 : 0) {
+                                usleep(250_000)
+                                _ = FullScreenControl.focusWindow(pid: pid, windowID: wid, element: el)
+                                if blockUntil(0.35, inFront) { focused = true; break }
+                            }
+                            if !focused { flLog("restore: window menu pressed=\(pressed), still not in front") }
+                        }
+                        if focused {
+                            usleep(250_000)   // let the switch animation finish
+                            method = "focus+ax"
+                            FullScreenControl.setFullScreen(el, true)
+                            ok = blockUntil(0.6, isFull)
+                            var usedMenu = false
+                            if !ok, FullScreenControl.exitViaMenu(pid: pid, enter: true) {
+                                method = "focus+menu"
+                                usedMenu = true
+                                ok = blockUntil(2.0, isFull)
+                            }
+                            // The shortcut toggles, so only when there was no menu item: after a menu press
+                            // that is still animating it would undo it. The keys go to whatever is in front.
+                            if !ok, !usedMenu, inFront() {
+                                method = "focus+keys"
+                                FullScreenControl.sendToggleFullScreenShortcut()
+                                ok = blockUntil(1.0, isFull)
+                            }
+                        } else {
+                            method = "nofocus"
+                        }
+                    }
+                    flLog("restore fullscreen \(id)#\(wid) ok=\(ok) method=\(method) "
+                          + String(format: "%.1fs", Date().timeIntervalSince(t0)))
+                    if ok { usleep(500_000) }   // let the animation finish before the next window
+                }
+            }
+            fullScreenedByLockIn.removeAll()
+            try? FileManager.default.removeItem(at: fullScreenAppsFile)
+            // Going back into full screen switches Spaces; end up in the app they were focusing in
+            if let li = lockIn {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                proc.arguments = ["-b", focusApp(li)]
+                try? proc.run()
+            }
+        }
+    }
+
+    func leaveLockIn() {
+        fullScreenExitGeneration += 1
+        fullScreenExitInProgress = false
+        stopSiteTimer()
+        inLockIn = false
+        restoreAppsAfterLockIn()
+        sessionPanel?.hide()
         buildWindows()
         applyKiosk()
         NSApp.activate(ignoringOtherApps: true)
         mainWindow?.makeKeyAndOrderFront(nil)
-        if let field = passField {
-            mainWindow?.makeFirstResponder(field)
+    }
+
+    func enforceLockIn(_ li: LockIn) {
+        if fullScreenExitInProgress { flLog("enforce skipped: fullscreen exit running"); return }
+        let me = ProcessInfo.processInfo.processIdentifier
+        let running = NSWorkspace.shared.runningApplications
+        let allowedApps = running.filter {
+            li.allowsApp($0.bundleIdentifier) && !$0.isTerminated
+        }
+        let allowed = allowedApps.first
+        if let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+           li.allowsApp(front) {
+            lastAllowedApp = front
+        }
+        // An app can report itself hidden while a window still shows (seen with Preview right after
+        // leaving full screen), so anything with a visible window gets hidden again too.
+        let onScreenPIDs = Set((CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                          kCGNullWindowID) as? [[String: Any]] ?? [])
+            .filter { ($0[kCGWindowLayer as String] as? Int) == 0 }
+            .compactMap { $0[kCGWindowOwnerPID as String] as? pid_t })
+        for app in running {
+            if app.activationPolicy == .regular,
+               app.processIdentifier != me,
+               !li.allowsApp(app.bundleIdentifier),
+               !app.isHidden || onScreenPIDs.contains(app.processIdentifier) {
+                let ok = app.hide()
+                flLog("hide \(app.bundleIdentifier ?? "?") -> \(ok)")
+                if let id = app.bundleIdentifier, !hiddenByLockIn.contains(id) {
+                    hiddenByLockIn.insert(id)
+                    try? hiddenByLockIn.sorted().joined(separator: "\n")
+                        .write(to: hiddenAppsFile, atomically: true, encoding: .utf8)
+                }
+            }
+        }
+        for app in allowedApps where app.isHidden {
+            app.unhide()
+        }
+        let front = NSWorkspace.shared.frontmostApplication
+        let frontIsAllowed = li.allowsApp(front?.bundleIdentifier)
+        if !frontIsAllowed { flLog("front=\(front?.bundleIdentifier ?? "-") allowedRunning=\(allowed != nil)") }
+        let frontIsMe = front?.processIdentifier == me
+        // Menu bar apps aren't .regular, so the loop above skips them. Hide one when it takes the
+        // front; Apple's own background UI (password prompts, Control Center, Force Quit) stays usable.
+        if let front = front, !frontIsAllowed, !frontIsMe, front.activationPolicy != .regular,
+           let id = front.bundleIdentifier, !id.hasPrefix("com.apple.") {
+            _ = front.hide()
+            if !hiddenByLockIn.contains(id) {
+                hiddenByLockIn.insert(id)
+                try? hiddenByLockIn.sorted().joined(separator: "\n")
+                    .write(to: hiddenAppsFile, atomically: true, encoding: .utf8)
+            }
+        }
+        if allowed == nil || (!frontIsAllowed && !frontIsMe) {
+            if Date().timeIntervalSince(lastOpenAttempt) > 1.5 {
+                lastOpenAttempt = Date()
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                proc.arguments = ["-b", focusApp(li)]
+                try? proc.run()
+            }
         }
     }
 
-    func showBreakPanel() {
-        if breakPanel != nil { return }
+    // MARK: Website lock
 
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 250, height: 64),
-                            styleMask: [.borderless, .nonactivatingPanel],
-                            backing: .buffered, defer: false)
-        panel.level = .floating
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        panel.isMovableByWindowBackground = true
-        panel.hasShadow = true
-        panel.backgroundColor = .clear
-        panel.isOpaque = false
-        panel.isReleasedWhenClosed = false
-
-        let effect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 250, height: 64))
-        effect.material = .hudWindow
-        effect.state = .active
-        effect.wantsLayer = true
-        effect.layer?.cornerRadius = 14
-        effect.layer?.masksToBounds = true
-        effect.autoresizingMask = [.width, .height]
-
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .centerX
-        stack.spacing = 2
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        effect.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.centerXAnchor.constraint(equalTo: effect.centerXAnchor),
-            stack.centerYAnchor.constraint(equalTo: effect.centerYAnchor)
-        ])
-
-        let title = NSTextField(labelWithString: "Break · 0:00")
-        title.font = NSFont.monospacedDigitSystemFont(ofSize: 17, weight: .semibold)
-        title.textColor = .white
-        title.alignment = .center
-        stack.addArrangedSubview(title)
-        breakLabel = title
-
-        let sub = NSTextField(labelWithString: "")
-        sub.font = NSFont.systemFont(ofSize: 12)
-        sub.textColor = NSColor.white.withAlphaComponent(0.7)
-        sub.alignment = .center
-        stack.addArrangedSubview(sub)
-        breakSubLabel = sub
-
-        panel.contentView = effect
-
-        if let screen = NSScreen.screens.first {
-            let vf = screen.visibleFrame
-            let x = vf.maxX - 250 - 16
-            let y = vf.maxY - 64 - 16
-            panel.setFrameOrigin(NSPoint(x: x, y: y))
+    /// Starts the fast website check. Runs independently of the full-screen exit so other tabs
+    /// can't stay usable while that's in progress.
+    func startSiteTimer() {
+        stopSiteTimer()
+        let t = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.siteTick() }
         }
-
-        panel.orderFrontRegardless()
-        breakPanel = panel
+        siteTimer = t
     }
 
-    func updateBreakPanel(session: Pomodoro, phase: (isBreak: Bool, round: Int, phaseEnd: Date)) {
-        guard let label = breakLabel, let sub = breakSubLabel else { return }
+    func stopSiteTimer() {
+        siteTimer?.invalidate()
+        siteTimer = nil
+    }
+
+    func siteTick() {
+        guard inLockIn, let li = lockIn, !li.domains.isEmpty,
+              let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+              li.restrictsSites(front),
+              let browser = SupportedBrowser.find(front),
+              !siteCheckInFlight else { return }
+        checkSite(li, browser)
+    }
+
+    /// Never changes an existing tab's URL. If the front window's visible tab isn't allowed, switches
+    /// to an allowed tab (in the front window if possible, else another window brought to the front),
+    /// or opens a single new tab on the allowed domain when there is no allowed tab anywhere.
+    func checkSite(_ li: LockIn, _ browser: SupportedBrowser) {
+        guard !li.domains.isEmpty else { return }
+        let domains = li.domains
+        siteCheckInFlight = true
+        let bid = browser.bundleID
+        let isSafari = browser.tabProperty == "current tab"
+        let visibleIndexExpr = isSafari
+            ? "index of current tab of w"
+            : "active tab index of w"
+        let script = """
+        if application id "\(bid)" is running then
+          tell application id "\(bid)"
+            set out to ""
+            set i to 0
+            repeat with w in windows
+              set i to i + 1
+              try
+                set vis to \(visibleIndexExpr)
+                set urls to URL of tabs of w
+                repeat with j from 1 to count of urls
+                  set flag to "0"
+                  if j is vis then set flag to "1"
+                  set out to out & (i as text) & (character id 9) & (j as text) & (character id 9) & flag & (character id 9) & (item j of urls) & linefeed
+                end repeat
+              end try
+            end repeat
+            return out
+          end tell
+        end if
+        """
+        ScriptRunner.shared.run(script) { [weak self] result in
+            guard let self = self else { return }
+            guard self.inLockIn, self.lockIn?.domains == domains else {
+                self.siteCheckInFlight = false
+                return
+            }
+            // Parse "i<TAB>j<TAB>A<TAB>url" lines
+            var tabs: [(window: Int, tab: Int, visible: Bool, url: String)] = []
+            for line in result.split(whereSeparator: \.isNewline) {
+                let parts = line.split(separator: "\t", maxSplits: 3, omittingEmptySubsequences: false)
+                guard parts.count == 4,
+                      let i = Int(parts[0]), let j = Int(parts[1]) else { continue }
+                tabs.append((i, j, parts[2] == "1", String(parts[3])))
+            }
+
+            // Front window's visible tab already allowed: remember it and do nothing.
+            if let front = tabs.first(where: { $0.window == 1 && $0.visible }),
+               li.allows(urlString: front.url) {
+                self.lastAllowedTab = (1, front.tab, front.url)
+                self.siteCheckInFlight = false
+                return
+            }
+
+            // Pick a target: a tab in window 1 first (preferring the last allowed URL), else any window.
+            let window1 = tabs.filter { $0.window == 1 && li.allows(urlString: $0.url) }
+            var target: (window: Int, tab: Int, visible: Bool, url: String)?
+            if let last = self.lastAllowedTab, last.window == 1,
+               let match = window1.first(where: { $0.url == last.url }) {
+                target = match
+            } else if let first = window1.first {
+                target = first
+            } else if let other = tabs.first(where: { $0.window > 1 && li.allows(urlString: $0.url) }) {
+                target = other
+            }
+
+            if let target = target {
+                self.lastAllowedTab = (target.window, target.tab, target.url)
+                let switchScript: String
+                if isSafari {
+                    switchScript = """
+                    tell application id "\(bid)"
+                      set current tab of window \(target.window) to tab \(target.tab) of window \(target.window)
+                      \(target.window > 1 ? "set index of window \(target.window) to 1" : "")
+                    end tell
+                    """
+                } else {
+                    switchScript = """
+                    tell application id "\(bid)"
+                      set active tab index of window \(target.window) to \(target.tab)
+                      \(target.window > 1 ? "set index of window \(target.window) to 1" : "")
+                    end tell
+                    """
+                }
+                flLog("site: switched to window \(target.window) tab \(target.tab)")
+                ScriptRunner.shared.run(switchScript) { [weak self] _ in
+                    self?.siteCheckInFlight = false
+                }
+                return
+            }
+
+            // No allowed tab anywhere: open one new tab, rate-limited so a slow load can't spawn duplicates.
+            guard Date().timeIntervalSince(self.lastNewTabAt) >= 5 else {
+                self.siteCheckInFlight = false
+                return
+            }
+            self.lastNewTabAt = Date()
+            let domain = domains[0]
+            let openScript: String
+            if isSafari {
+                openScript = """
+                tell application id "\(bid)"
+                  if (count of windows) is 0 then
+                    make new document with properties {URL:"https://\(domain)"}
+                  else
+                    tell window 1 to set current tab to (make new tab with properties {URL:"https://\(domain)"})
+                  end if
+                end tell
+                """
+            } else {
+                openScript = """
+                tell application id "\(bid)"
+                  if (count of windows) is 0 then
+                    make new window
+                    set URL of active tab of window 1 to "https://\(domain)"
+                  else
+                    make new tab at end of tabs of window 1 with properties {URL:"https://\(domain)"}
+                  end if
+                end tell
+                """
+            }
+            flLog("site: opened new tab")
+            ScriptRunner.shared.run(openScript) { [weak self] _ in
+                self?.siteCheckInFlight = false
+            }
+        }
+    }
+
+    func updateSessionPanel(session: Pomodoro?, phase: (isBreak: Bool, round: Int, phaseEnd: Date)?) {
+        func clock(_ seconds: Int) -> String {
+            seconds >= 3600
+                ? String(format: "%d:%02d:%02d", seconds / 3600, (seconds % 3600) / 60, seconds % 60)
+                : String(format: "%d:%02d", seconds / 60, seconds % 60)
+        }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "h:mm a"
+        // "Notes and Chrome · desmos.com" (or "" for a whole-screen lock)
+        var place = allowedAppDisplayName()
+        if let domains = lockIn?.domains, !domains.isEmpty {
+            place += (place.isEmpty ? "" : " · ") + domains.joined(separator: ", ")
+        }
+        func withPlace(_ tail: String) -> String { place.isEmpty ? tail : "\(place) · \(tail)" }
+
+        guard let session = session, let phase = phase else {
+            // Plain lock (start / until): count down to the end time.
+            let remaining = max(0, Int(endTime.timeIntervalSinceNow.rounded(.up)))
+            let start = lockStartDate()
+            let total = endTime.timeIntervalSince(start)
+            let progress = total > 0 ? Date().timeIntervalSince(start) / total : 0
+            makeSessionPanel().update(time: clock(remaining), label: "Focus",
+                                      detail: withPlace("until " + formatter.string(from: endTime)),
+                                      progress: progress, isBreak: false, unlockTitle: "Unlock…")
+            return
+        }
         let remaining = max(0, Int(phase.phaseEnd.timeIntervalSinceNow.rounded(.up)))
-        let m = remaining / 60
-        let s = remaining % 60
-        label.stringValue = String(format: "Break · %d:%02d", m, s)
-        let nextRound = min(phase.round + 1, session.rounds)
-        sub.stringValue = "Locks again for round \(nextRound) of \(session.rounds)"
+        let phaseLength = phase.isBreak ? session.brk : session.focus
+        let progress = phaseLength > 0 ? (phaseLength - Double(remaining)) / phaseLength : 0
+        if phase.isBreak {
+            let next = min(phase.round + 1, session.rounds)
+            let detail = lockIn != nil && !place.isEmpty
+                ? "Back to \(place) for round \(next)"
+                : "Locks again for round \(next) of \(session.rounds)"
+            makeSessionPanel().update(time: clock(remaining),
+                                      label: "Break · round \(phase.round) of \(session.rounds)",
+                                      detail: detail, progress: progress, isBreak: true,
+                                      unlockTitle: "End session…")
+        } else {
+            makeSessionPanel().update(time: clock(remaining),
+                                      label: "Focus · round \(phase.round) of \(session.rounds)",
+                                      detail: withPlace("break at " + formatter.string(from: phase.phaseEnd)),
+                                      progress: progress, isBreak: false, unlockTitle: "Unlock…")
+        }
+    }
+
+    func allowedAppDisplayName() -> String {
+        guard let li = lockIn else { return "" }
+        if allowedAppBundleID != li.apps.joined(separator: ",") {
+            allowedAppBundleID = li.apps.joined(separator: ",")
+            allowedAppName = nil
+        }
+        if let cached = allowedAppName { return cached }
+        let names = li.apps.map { bundleID -> String in
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+                let display = FileManager.default.displayName(atPath: url.path)
+                return display.hasSuffix(".app") ? String(display.dropLast(4)) : display
+            }
+            return bundleID
+        }
+        let name: String
+        switch names.count {
+        case 0: name = ""
+        case 1: name = names[0]
+        case 2: name = "\(names[0]) and \(names[1])"
+        default: name = names.dropLast().joined(separator: ", ") + " and " + names[names.count - 1]
+        }
+        allowedAppName = name
+        return name
     }
 
     func toggleClock() {
@@ -1379,28 +2277,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             }
         }
 
+        let timeFormatter = DateFormatter()
+        timeFormatter.dateFormat = "h:mm a"
         for label in focusTitleLabels {
             if let session = pomodoro {
                 let phase = session.phase(at: Date())
+                if phase.isBreak {
+                    // Break isn't shown on this screen; keep the last focus text.
+                    continue
+                }
                 let round = min(max(phase.round, 1), session.rounds)
-                label.attributedStringValue = NSAttributedString(
-                    string: "ROUND \(round) OF \(session.rounds)", attributes: [
-                        .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-                        .foregroundColor: NSColor.white.withAlphaComponent(0.6),
-                        .kern: 2.5])
+                label.stringValue = "Round \(round) of \(session.rounds) · break at "
+                    + timeFormatter.string(from: phase.phaseEnd)
             } else {
-                label.attributedStringValue = NSAttributedString(
-                    string: "FOCUS MODE", attributes: [
-                        .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-                        .foregroundColor: NSColor.white.withAlphaComponent(0.6),
-                        .kern: 2.5])
+                label.stringValue = "Focus · ends " + timeFormatter.string(from: endTime)
             }
         }
 
+        // Progress bar
+        let progress: CGFloat
+        if let session = pomodoro {
+            let phase = session.phase(at: Date())
+            if phase.isBreak {
+                progress = 0
+            } else {
+                let total = session.focus
+                let elapsed = total - max(0, phase.phaseEnd.timeIntervalSinceNow)
+                progress = total > 0 ? CGFloat(elapsed / total) : 0
+            }
+        } else {
+            let start = lockStartDate()
+            let total = endTime.timeIntervalSince(start)
+            let elapsed = Date().timeIntervalSince(start)
+            progress = total > 0 ? CGFloat(elapsed / total) : 0
+        }
+        let clamped = min(max(progress, 0), 1)
+        for fill in progressFills {
+            fill.constant = progressTrackWidth * clamped
+        }
+        for track in progressTracks {
+            track.isHidden = showClock
+        }
+
+        let clockFormatter = DateFormatter()
+        clockFormatter.dateFormat = "h:mm"
+        let clockText = clockFormatter.string(from: Date())
+        for label in clockLabels {
+            label.stringValue = clockText
+        }
+
         if showClock {
-            let clockFormatter = DateFormatter()
-            clockFormatter.dateFormat = "h:mm"
-            let clockText = clockFormatter.string(from: Date())
 
             let unlockFormatter = DateFormatter()
             unlockFormatter.dateFormat = "h:mm a"
@@ -1421,7 +2347,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             let h = remaining / 3600
             let m = (remaining % 3600) / 60
             let s = remaining % 60
-            let text = String(format: "%02d:%02d:%02d", h, m, s)
+            let text = h >= 1
+                ? String(format: "%d:%02d:%02d", h, m, s)
+                : String(format: "%02d:%02d", m, s)
             for label in countdownLabels {
                 label.stringValue = text
             }
@@ -1442,6 +2370,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         // Optimistically flip the icon, then send the command.
         isPlaying.toggle()
         updatePlayPauseIcon()
+        sessionPanel?.setPlaying(isPlaying)
         spotify("tell application \"Spotify\" to playpause")
     }
 
@@ -1491,6 +2420,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         end if
         """
         ScriptRunner.shared.run(script) { result in
+            if result == "NOTRUNNING" {
+                self.sessionPanel?.updateTrack(text: "Spotify isn't open", playing: false, spotifyRunning: false)
+            } else if result == "STOPPED" || result.isEmpty {
+                self.sessionPanel?.updateTrack(text: "Nothing playing", playing: false, spotifyRunning: true)
+            } else {
+                let parts = result.components(separatedBy: "|")
+                let playing = parts.count > 1 && parts[1] == "playing"
+                self.sessionPanel?.updateTrack(text: parts[0], playing: playing, spotifyRunning: true)
+                self.isPlaying = playing
+            }
+            // Album art feeds both the lock screen and the timer bar, so load it before the
+            // lock-screen-only part below (the lock windows don't exist during an app lock).
+            if result == "NOTRUNNING" || result == "STOPPED" || result.isEmpty {
+                self.clearArt()
+            } else {
+                let parts = result.components(separatedBy: "|")
+                let artURL = parts.count > 2 ? parts[2] : ""
+                if artURL.isEmpty { self.clearArt() } else { self.loadArt(urlString: artURL) }
+            }
             guard let trackLabel = self.trackLabel else { return }
             self.spotifyRunning = (result != "NOTRUNNING")
             self.transportRow?.isHidden = !self.spotifyRunning
@@ -1498,24 +2446,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             if result == "NOTRUNNING" {
                 trackLabel.stringValue = "Spotify isn't open"
                 self.openSpotifyButton?.isHidden = false
-                self.clearArt()
+                if let player = trackLabel.superview as? NSStackView {
+                    player.setCustomSpacing(12, after: trackLabel)
+                }
             } else if result == "STOPPED" || result.isEmpty {
                 trackLabel.stringValue = "Nothing playing"
                 self.openSpotifyButton?.isHidden = true
-                self.clearArt()
+                if let player = trackLabel.superview as? NSStackView {
+                    player.setCustomSpacing(26, after: trackLabel)
+                }
             } else {
+                if let player = trackLabel.superview as? NSStackView {
+                    player.setCustomSpacing(26, after: trackLabel)
+                }
                 let parts = result.components(separatedBy: "|")
                 trackLabel.stringValue = parts.first ?? result
                 self.openSpotifyButton?.isHidden = true
                 if parts.count > 1 {
                     self.isPlaying = (parts[1] == "playing")
                     self.updatePlayPauseIcon()
-                }
-                let artURL = parts.count > 2 ? parts[2] : ""
-                if artURL.isEmpty {
-                    self.clearArt()
-                } else {
-                    self.loadArt(urlString: artURL)
                 }
             }
         }
@@ -1656,6 +2605,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }
 
     func applyArt() {
+        sessionPanel?.setArtwork(currentArt)
         let transition = CATransition()
         transition.type = .fade
         transition.duration = 0.6
@@ -1666,9 +2616,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         for layer in dimLayers {
             layer.isHidden = (blurredArt == nil)
         }
-        coverView?.image = currentArt
-        coverView?.isHidden = false
-        if currentArt == nil { coverView?.image = AppDelegate.placeholderArt }
+        if currentArt == nil {
+            coverView?.isHidden = true
+            coverContainer?.isHidden = true
+        } else {
+            coverView?.image = currentArt
+            coverView?.isHidden = false
+            coverContainer?.isHidden = false
+        }
     }
 
     // MARK: Passcode
@@ -1683,16 +2638,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         passCountLabel?.stringValue = "\(limited.count) / 40"
     }
 
+    func passcodeMatches(_ entered: String) -> Bool {
+        let digits = String(entered.filter { $0.isASCII && $0.isNumber })
+        guard let stored = try? String(contentsOf: hashFile, encoding: .utf8) else { return false }
+        let expected = stored.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let digest = SHA256.hash(data: Data(digits.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return hex == expected
+    }
+
     @objc func attemptUnlock() {
         guard let field = passField, field.isEnabled else { return }
         if Date() < fieldDisabledUntil { return }
         // Text pasted or set without a change event can still contain spaces
         let entered = String(field.stringValue.filter { $0.isASCII && $0.isNumber })
-        guard let stored = try? String(contentsOf: hashFile, encoding: .utf8) else { return }
-        let expected = stored.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let digest = SHA256.hash(data: Data(entered.utf8))
-        let hex = digest.map { String(format: "%02x", $0) }.joined()
-        if hex == expected {
+        guard FileManager.default.fileExists(atPath: hashFile.path) else { return }
+        if passcodeMatches(entered) {
             cleanupAndExit()
         } else {
             field.stringValue = ""

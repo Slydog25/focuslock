@@ -57,11 +57,11 @@ final class TutorialController: NSObject, NSWindowDelegate {
              actions: []),
         Page(symbol: "key.fill",
              title: "Give your code to someone",
-             body: "Give the 40-digit code to someone you trust, like a friend or parent, and don't keep a copy yourself. That way you can't just let yourself out.\n\nWhen you really need out, they text the code to you and the lock ends. New code makes a fresh one, and the old one stops working right away.",
+             body: "Give the 40-digit code to someone you trust, like a friend or parent, and don't keep a copy yourself. That way you can't just let yourself out.\n\nWhen you really need out, they text the code to you and the lock ends. New code makes a fresh one, and the old one stops working right away.\n\nThe code is hidden behind the Show button in the FocusLock window.",
              actions: []),
         Page(symbol: "timer",
              title: "Starting a lock",
-             body: "Lock for: pick 30 min, 1 hr, 2 hrs, or Custom… for any length.\n\nPomodoro: focus in locked blocks with short breaks between them. Your Mac is unlocked during a break and locks again when it ends.\n\nLock until: pick a time and FocusLock stays on until then. Any lock can be up to 12 hours long.",
+             body: "Pick a mode at the top.\n\nTimer: 30 min, 1 hr, 2 hrs, or Custom… for any length.\nPomodoro: focus blocks with short breaks in between. Pick a preset, or Custom to set your own. Your Mac is unlocked during a break, but ending the session early still needs the code.\nUntil: stay locked until a set time.\n\nStay in: lock the whole screen, or keep yourself in one app or on one website. Any lock can be up to 12 hours long.",
              actions: []),
         Page(symbol: "moon.stars.fill",
              title: "While you're locked",
@@ -71,6 +71,12 @@ final class TutorialController: NSObject, NSWindowDelegate {
              title: "Getting out early",
              body: "Ask the person who has your code to text it to you. Any message with the code in it, from anyone, ends the lock within a few seconds.\n\nThe code can also be typed into the box at the bottom of the lock screen. A wrong code pauses the box for 10 seconds.",
              actions: []),
+        Page(symbol: "macwindow.on.rectangle",
+             title: "Staying in chosen apps and websites",
+             body: "Focus › Chosen apps and websites keeps you in the apps you pick and hides everything else. Add a browser and some websites to keep its tabs on those sites. For it to also take other apps out of full screen, so you can't swipe over to them, FocusLock needs Accessibility access. They go back to full screen when focus ends.\n\nFor a website, macOS also asks once to let FocusLock control your browser, so it can switch you back to an allowed tab.",
+             actions: [
+                Action(title: "Allow Accessibility", handler: { TutorialController.requestAccessibility() })
+             ]),
         Page(symbol: "gearshape.fill",
              title: "One-time setup",
              body: "Spotify control lets the lock screen play, pause and skip.\n\nText unlock needs Full Disk Access so FocusLock can read Messages. For green-bubble texts, also turn on iPhone Settings › Messages › Text Message Forwarding for this Mac.",
@@ -318,6 +324,16 @@ final class TutorialController: NSObject, NSWindowDelegate {
         proc.executableURL = exe
         proc.arguments = ["--setup"]
         try? proc.run()
+    }
+
+    /// Shows macOS's Accessibility prompt; if access is already on, opens the settings pane instead.
+    private static func requestAccessibility() {
+        let prompt = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        if AXIsProcessTrustedWithOptions(prompt) {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                NSWorkspace.shared.open(url)
+            }
+        }
     }
 
     private static func openFullDiskAccess() {

@@ -15,6 +15,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 import Cocoa
+import ApplicationServices
+import UniformTypeIdentifiers
 
 // Launcher window for FocusLock (shown when the app is opened with no lock active).
 
@@ -26,15 +28,22 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     private var window: NSWindow!
 
+    // Mode tabs
+    private var modeTabs: NSSegmentedControl!
+    private var timerPane: NSView!
+    private var pomodoroPane: NSView!
+    private var untilPane: NSView!
+
     // Code section
     private var codeLabel: NSTextField!
+    private var codeCaption: NSTextField!
+    private var codeShowButton: NSButton!
     private var copyButton: NSButton!
     private var newCodeButton: NSButton!
     private var copyResetWork: DispatchWorkItem?
 
     // Duration section
     private var durationSegments: NSSegmentedControl!
-    private var durationButton: NSButton!
     private var selectedMinutes: Int = 60
     private var previousSegment: Int = 1
     private var customSheet: NSWindow?
@@ -46,21 +55,41 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var sheetOKButton: NSButton!
 
     // Pomodoro section
+    private var presetPopup: NSPopUpButton!
+    private var customRow: NSView!
     private var pomodoroFocusField: NSTextField!
     private var pomodoroFocusStepper: NSStepper!
     private var pomodoroBreakField: NSTextField!
     private var pomodoroBreakStepper: NSStepper!
     private var pomodoroRoundsField: NSTextField!
     private var pomodoroRoundsStepper: NSStepper!
-    private var pomodoroButton: NSButton!
-    private var pomodoroCaption: NSTextField!
     private var suggestionsWindow: NSWindow?
+
+    // Lock-in section
+    private var lockModeRow: NSStackView!
+    private var lockModePopup: NSPopUpButton!
+    private var appsSection: NSStackView!
+    private var appRowsStack: NSStackView!
+    private var addAppButton: NSButton!
+    private var websitesSection: NSStackView!
+    private var siteRow: NSStackView!
+    private var browserPopup: NSPopUpButton!
+    private var siteField: NSTextField!
+    private var siteHint: NSTextField!
+    private var axAskedThisLaunch = false
+
+    // Section headers that change with the mode
+    private var durationHeader: NSTextField!
+    private var codeDotsLabel: NSTextField!
 
     // Until section
     private var untilPicker: NSDatePicker!
-    private var untilButton: NSButton!
-    private var untilCaption: NSTextField!
+    private var untilRelativeLabel: NSTextField!
     private var untilTimer: Timer?
+
+    // Start
+    private var startButton: NSButton!
+    private var startCaption: NSTextField!
 
     static func run() {
         let controller = LauncherController()
@@ -81,20 +110,22 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         // First run: make an emergency code so there's always a way out
+        var generatedFirstCode = false
         if !FileManager.default.fileExists(atPath: hashFile.path) && readSavedCode() == nil {
-            generateAndSaveCode()
+            generatedFirstCode = generateAndSaveCode()
         }
         refreshCodeDisplay()
+        if generatedFirstCode {
+            setCodeVisible(true)
+        }
         // Default duration: 1 hr
         selectedMinutes = 60
         previousSegment = 1
         durationSegments.selectedSegment = 1
-        refreshDuration()
-        refreshUntil()
+        refreshStart()
         untilTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.refreshUntil()
-                self?.refreshPomodoro()
+                self?.refreshStart()
             }
         }
 
@@ -210,143 +241,238 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         let content = NSView()
         content.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
-            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 24),
-            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -24)
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+            stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20)
         ])
         w.contentView = content
 
-        // 2. Emergency code
-        stack.addArrangedSubview(sectionTitle("Emergency code"))
+        // 1. Mode tabs
+        let tabs = NSSegmentedControl(labels: ["Timer", "Pomodoro", "Until"],
+                                      trackingMode: .selectOne,
+                                      target: self,
+                                      action: #selector(modeChanged))
+        if #available(macOS 11.0, *) {
+            tabs.controlSize = .large
+        } else {
+            tabs.controlSize = .regular
+        }
+        if #available(macOS 10.13, *) {
+            tabs.segmentDistribution = .fillEqually
+        }
+        let savedMode = UserDefaults.standard.integer(forKey: "launcherMode")
+        tabs.selectedSegment = (savedMode >= 0 && savedMode <= 2) ? savedMode : 0
+        modeTabs = tabs
+        stack.addArrangedSubview(tabs)
+        fullWidth(tabs, in: stack)
+
+        // 2. Duration section
+        durationHeader = sectionHeader("How long")
+        stack.addArrangedSubview(durationHeader)
+        stack.setCustomSpacing(6, after: durationHeader)
+
+        let panesStack = NSStackView()
+        panesStack.orientation = .vertical
+        panesStack.alignment = .leading
+        panesStack.spacing = 10
+
+        timerPane = buildTimerPane()
+        panesStack.addArrangedSubview(timerPane)
+
+        pomodoroPane = buildPomodoroPane()
+        panesStack.addArrangedSubview(pomodoroPane)
+
+        untilPane = buildUntilPane()
+        panesStack.addArrangedSubview(untilPane)
+
+        let durationCard = card(panesStack)
+        stack.addArrangedSubview(durationCard)
+        fullWidth(durationCard, in: stack)
+
+        // 3. Stay in section
+        let stayHeader = sectionHeader("Focus")
+        stack.addArrangedSubview(stayHeader)
+        stack.setCustomSpacing(6, after: stayHeader)
+
+        let stayInner = NSStackView()
+        stayInner.orientation = .vertical
+        stayInner.alignment = .leading
+        stayInner.spacing = 10
+
+        lockModeRow = NSStackView()
+        lockModeRow.orientation = .horizontal
+        lockModeRow.alignment = .centerY
+        lockModeRow.spacing = 8
+        lockModeRow.addArrangedSubview(label("Stay in"))
+        let lockSpacer = NSView()
+        lockSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        lockModeRow.addArrangedSubview(lockSpacer)
+        lockModePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        lockModePopup.addItems(withTitles: ["Whole screen", "Chosen apps and websites"])
+        lockModePopup.target = self
+        lockModePopup.action = #selector(lockModeChanged)
+        lockModeRow.addArrangedSubview(lockModePopup)
+        stayInner.addArrangedSubview(lockModeRow)
+        fullWidth(lockModeRow, in: stayInner)
+
+        // Apps section (mode 1)
+        appsSection = NSStackView()
+        appsSection.orientation = .vertical
+        appsSection.alignment = .leading
+        appsSection.spacing = 10
+
+        let appsSeparator = separator()
+        appsSection.addArrangedSubview(appsSeparator)
+        fullWidth(appsSeparator, in: appsSection)
+
+        let appsSubheader = NSTextField(labelWithString: "Apps")
+        appsSubheader.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        appsSubheader.textColor = .secondaryLabelColor
+        appsSection.addArrangedSubview(appsSubheader)
+
+        appRowsStack = NSStackView()
+        appRowsStack.orientation = .vertical
+        appRowsStack.alignment = .leading
+        appRowsStack.spacing = 6
+        appsSection.addArrangedSubview(appRowsStack)
+        fullWidth(appRowsStack, in: appsSection)
+
+        addAppButton = NSButton(title: "Add app", target: self, action: #selector(addAppRowFromButton))
+        addAppButton.isBordered = false
+        addAppButton.image = NSImage(systemSymbolName: "plus.circle.fill", accessibilityDescription: nil)
+        addAppButton.imagePosition = .imageLeading
+        addAppButton.contentTintColor = .controlAccentColor
+        appsSection.addArrangedSubview(addAppButton)
+        stayInner.addArrangedSubview(appsSection)
+        fullWidth(appsSection, in: stayInner)
+
+        // Websites section (mode 1)
+        websitesSection = NSStackView()
+        websitesSection.orientation = .vertical
+        websitesSection.alignment = .leading
+        websitesSection.spacing = 10
+
+        let sitesSeparator = separator()
+        websitesSection.addArrangedSubview(sitesSeparator)
+        fullWidth(sitesSeparator, in: websitesSection)
+
+        let sitesSubheader = NSTextField(labelWithString: "Websites")
+        sitesSubheader.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        sitesSubheader.textColor = .secondaryLabelColor
+        websitesSection.addArrangedSubview(sitesSubheader)
+
+        siteRow = NSStackView()
+        siteRow.orientation = .horizontal
+        siteRow.alignment = .centerY
+        siteRow.spacing = 8
+        browserPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        browserPopup.target = self
+        browserPopup.action = #selector(browserChanged)
+        siteRow.addArrangedSubview(browserPopup)
+        siteField = NSTextField()
+        siteField.placeholderString = "desmos.com, docs.google.com"
+        siteField.delegate = self
+        siteField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        siteField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        siteRow.addArrangedSubview(siteField)
+        websitesSection.addArrangedSubview(siteRow)
+        fullWidth(siteRow, in: websitesSection)
+
+        siteHint = wrappingCaption("Leave empty if you don't need a browser. With websites listed, tabs on other sites switch back to an allowed one. Subdomains count: google.com allows all of Google.")
+        websitesSection.addArrangedSubview(siteHint)
+        fullWidth(siteHint, in: websitesSection)
+
+        stayInner.addArrangedSubview(websitesSection)
+        fullWidth(websitesSection, in: stayInner)
+
+        let stayCard = card(stayInner)
+        stack.addArrangedSubview(stayCard)
+        fullWidth(stayCard, in: stack)
+
+        // Populate lock-in popups and restore saved choices
+        populateBrowserPopup()
+        restoreLockInDefaults()
+        refreshLockInRows()
+
+        // 4. Start button
+        startButton = NSButton(title: "Start", target: self, action: #selector(start))
+        startButton.bezelStyle = .rounded
+        if #available(macOS 11.0, *) {
+            startButton.controlSize = .large
+            startButton.bezelColor = .controlAccentColor
+        } else {
+            startButton.controlSize = .regular
+        }
+        startButton.keyEquivalent = "\r"
+        stack.addArrangedSubview(startButton)
+        fullWidth(startButton, in: stack)
+
+        // 5. Start caption
+        startCaption = wrappingCaption("")
+        startCaption.alignment = .center
+        stack.addArrangedSubview(startCaption)
+        fullWidth(startCaption, in: stack)
+
+        // 6. Emergency code section
+        let codeHeader = sectionHeader("Emergency code")
+        stack.addArrangedSubview(codeHeader)
+        stack.setCustomSpacing(6, after: codeHeader)
+
+        let codeInner = NSStackView()
+        codeInner.orientation = .vertical
+        codeInner.alignment = .leading
+        codeInner.spacing = 10
+
+        let codeRow = NSStackView()
+        codeRow.orientation = .horizontal
+        codeRow.alignment = .centerY
+        codeRow.spacing = 8
 
         codeLabel = NSTextField(labelWithString: "")
         codeLabel.font = NSFont.monospacedSystemFont(ofSize: 17, weight: .medium)
         codeLabel.isSelectable = true
         codeLabel.lineBreakMode = .byClipping
         codeLabel.maximumNumberOfLines = 2
-        stack.addArrangedSubview(codeLabel)
+        codeLabel.isHidden = true
+        codeRow.addArrangedSubview(codeLabel)
 
-        let codeButtons = NSStackView()
-        codeButtons.orientation = .horizontal
-        codeButtons.alignment = .centerY
-        codeButtons.spacing = 10
+        codeDotsLabel = NSTextField(labelWithString: "••••  ••••")
+        codeDotsLabel.font = NSFont.monospacedSystemFont(ofSize: 17, weight: .medium)
+        codeDotsLabel.textColor = .secondaryLabelColor
+        codeRow.addArrangedSubview(codeDotsLabel)
+
+        let codeSpacer = NSView()
+        codeSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        codeRow.addArrangedSubview(codeSpacer)
+
+        codeShowButton = NSButton(title: "Show", target: self, action: #selector(toggleCodeVisibility))
+        codeShowButton.bezelStyle = .rounded
+        codeShowButton.controlSize = .small
+        codeRow.addArrangedSubview(codeShowButton)
 
         copyButton = makeButton(title: "Copy", symbol: "doc.on.doc",
                                 action: #selector(copyCode))
-        codeButtons.addArrangedSubview(copyButton)
+        copyButton.controlSize = .small
+        codeRow.addArrangedSubview(copyButton)
 
         newCodeButton = makeButton(title: "New code", symbol: "arrow.clockwise",
                                    action: #selector(newCode))
-        codeButtons.addArrangedSubview(newCodeButton)
-        stack.addArrangedSubview(codeButtons)
+        newCodeButton.controlSize = .small
+        codeRow.addArrangedSubview(newCodeButton)
 
-        let codeCaption = caption("Give this to someone you trust. If they text it to you, the lock ends.")
-        stack.addArrangedSubview(codeCaption)
+        codeInner.addArrangedSubview(codeRow)
+        fullWidth(codeRow, in: codeInner)
 
-        // 3. Lock for
-        stack.addArrangedSubview(sectionTitle("Lock for"))
+        codeCaption = wrappingCaption("Give this to someone you trust. If they text it to you, the lock ends.")
+        codeInner.addArrangedSubview(codeCaption)
+        fullWidth(codeCaption, in: codeInner)
 
-        let segments = NSSegmentedControl(labels: ["30 min", "1 hr", "2 hrs", "Custom…"],
-                                          trackingMode: .selectOne,
-                                          target: self,
-                                          action: #selector(durationSegmentChanged))
-        if #available(macOS 11.0, *) {
-            segments.controlSize = .large
-        } else {
-            segments.controlSize = .regular
-        }
-        segments.selectedSegment = 1
-        durationSegments = segments
-        stack.addArrangedSubview(segments)
+        let codeCard = card(codeInner)
+        stack.addArrangedSubview(codeCard)
+        fullWidth(codeCard, in: stack)
 
-        durationButton = NSButton(title: "Lock for 1 hr", target: self, action: #selector(startDurationLock))
-        durationButton.bezelStyle = .rounded
-        durationButton.keyEquivalent = "\r"
-        stack.addArrangedSubview(durationButton)
-
-        // 4. Pomodoro
-        stack.addArrangedSubview(sectionTitle("Pomodoro"))
-
-        let pomodoroRow = NSStackView()
-        pomodoroRow.orientation = .horizontal
-        pomodoroRow.alignment = .centerY
-        pomodoroRow.spacing = 6
-
-        pomodoroRow.addArrangedSubview(label("Focus"))
-        pomodoroFocusField = makeNumberField(max: 120)
-        pomodoroRow.addArrangedSubview(pomodoroFocusField)
-        pomodoroFocusStepper = makeStepper(min: 5, max: 120, increment: 5, wraps: false)
-        pomodoroFocusStepper.target = self
-        pomodoroFocusStepper.action = #selector(pomodoroFocusStepperChanged)
-        pomodoroRow.addArrangedSubview(pomodoroFocusStepper)
-        pomodoroRow.addArrangedSubview(label("min"))
-
-        pomodoroRow.addArrangedSubview(label("Break"))
-        pomodoroBreakField = makeNumberField(max: 30)
-        pomodoroRow.addArrangedSubview(pomodoroBreakField)
-        pomodoroBreakStepper = makeStepper(min: 1, max: 30, increment: 1, wraps: false)
-        pomodoroBreakStepper.target = self
-        pomodoroBreakStepper.action = #selector(pomodoroBreakStepperChanged)
-        pomodoroRow.addArrangedSubview(pomodoroBreakStepper)
-        pomodoroRow.addArrangedSubview(label("min"))
-
-        pomodoroRow.addArrangedSubview(label("Rounds"))
-        pomodoroRoundsField = makeNumberField(max: 12)
-        pomodoroRow.addArrangedSubview(pomodoroRoundsField)
-        pomodoroRoundsStepper = makeStepper(min: 1, max: 12, increment: 1, wraps: false)
-        pomodoroRoundsStepper.target = self
-        pomodoroRoundsStepper.action = #selector(pomodoroRoundsStepperChanged)
-        pomodoroRow.addArrangedSubview(pomodoroRoundsStepper)
-
-        stack.addArrangedSubview(pomodoroRow)
-
-        let pomodoroButtons = NSStackView()
-        pomodoroButtons.orientation = .horizontal
-        pomodoroButtons.alignment = .centerY
-        pomodoroButtons.spacing = 8
-
-        pomodoroButton = NSButton(title: "Start Pomodoro", target: self, action: #selector(startPomodoro))
-        pomodoroButton.bezelStyle = .rounded
-        pomodoroButtons.addArrangedSubview(pomodoroButton)
-
-        let suggestionsButton = NSButton(title: "Suggestions…", target: self, action: #selector(showSuggestions))
-        suggestionsButton.bezelStyle = .rounded
-        pomodoroButtons.addArrangedSubview(suggestionsButton)
-
-        stack.addArrangedSubview(pomodoroButtons)
-
-        pomodoroCaption = caption("")
-        stack.addArrangedSubview(pomodoroCaption)
-
-        // Defaults: 25 / 5 / 4
-        pomodoroFocusField.integerValue = 25
-        pomodoroFocusStepper.integerValue = 25
-        pomodoroBreakField.integerValue = 5
-        pomodoroBreakStepper.integerValue = 5
-        pomodoroRoundsField.integerValue = 4
-        pomodoroRoundsStepper.integerValue = 4
-        refreshPomodoro()
-
-        // 5. Lock until
-        stack.addArrangedSubview(sectionTitle("Lock until"))
-
-        untilPicker = NSDatePicker()
-        untilPicker.datePickerStyle = .textFieldAndStepper
-        untilPicker.datePickerElements = .hourMinute
-        untilPicker.dateValue = nextWholeHour()
-        untilPicker.target = self
-        untilPicker.action = #selector(untilPickerChanged)
-        stack.addArrangedSubview(untilPicker)
-
-        untilButton = NSButton(title: "Lock until", target: self, action: #selector(startUntilLock))
-        untilButton.bezelStyle = .rounded
-        stack.addArrangedSubview(untilButton)
-
-        untilCaption = caption("")
-        stack.addArrangedSubview(untilCaption)
-
-        // Footer
+        // 7. Footer
         let footer = NSTextField(labelWithString: "")
         textUnlockLabel = footer
         footer.font = NSFont.systemFont(ofSize: 11)
@@ -360,8 +486,11 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         footerRow.orientation = .horizontal
         footerRow.alignment = .centerY
         stack.addArrangedSubview(footerRow)
-        footerRow.widthAnchor.constraint(equalTo: stack.widthAnchor,
-                                         constant: -(stack.edgeInsets.left + stack.edgeInsets.right)).isActive = true
+        fullWidth(footerRow, in: stack)
+
+        // Apply initial mode visibility
+        applyModeVisibility()
+        refreshStart()
 
         // Size the window to fit the content
         content.layoutSubtreeIfNeeded()
@@ -369,11 +498,168 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         w.setContentSize(NSSize(width: 480, height: fitting.height))
     }
 
+    private func buildTimerPane() -> NSView {
+        let pane = NSStackView()
+        pane.orientation = .vertical
+        pane.alignment = .leading
+        pane.spacing = 8
+
+        let segments = NSSegmentedControl(labels: ["30 min", "1 hr", "2 hrs", "Custom…"],
+                                          trackingMode: .selectOne,
+                                          target: self,
+                                          action: #selector(durationSegmentChanged))
+        if #available(macOS 11.0, *) {
+            segments.controlSize = .large
+        } else {
+            segments.controlSize = .regular
+        }
+        segments.selectedSegment = 1
+        durationSegments = segments
+        pane.addArrangedSubview(segments)
+        return pane
+    }
+
+    private func buildPomodoroPane() -> NSView {
+        let pane = NSStackView()
+        pane.orientation = .vertical
+        pane.alignment = .leading
+        pane.spacing = 8
+
+        let presetRow = NSStackView()
+        presetRow.orientation = .horizontal
+        presetRow.alignment = .centerY
+        presetRow.spacing = 8
+
+        presetPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        presetPopup.addItems(withTitles: ["Classic · 25/5 × 4",
+                                          "Short sprints · 12/3 × 6",
+                                          "Deep work · 50/10 × 3",
+                                          "52/17 · 52/17 × 3",
+                                          "Custom"])
+        presetPopup.target = self
+        presetPopup.action = #selector(presetChanged)
+        presetRow.addArrangedSubview(presetPopup)
+
+        let whyButton = NSButton(title: "Why?", target: self, action: #selector(showSuggestions))
+        whyButton.isBordered = false
+        whyButton.contentTintColor = .linkColor
+        presetRow.addArrangedSubview(whyButton)
+        pane.addArrangedSubview(presetRow)
+
+        pomodoroFocusField = makeNumberField(max: 120)
+        pomodoroFocusStepper = makeStepper(min: 5, max: 120, increment: 5, wraps: false)
+        pomodoroFocusStepper.target = self
+        pomodoroFocusStepper.action = #selector(pomodoroFocusStepperChanged)
+
+        pomodoroBreakField = makeNumberField(max: 30)
+        pomodoroBreakStepper = makeStepper(min: 1, max: 30, increment: 1, wraps: false)
+        pomodoroBreakStepper.target = self
+        pomodoroBreakStepper.action = #selector(pomodoroBreakStepperChanged)
+
+        pomodoroRoundsField = makeNumberField(max: 12)
+        pomodoroRoundsStepper = makeStepper(min: 1, max: 12, increment: 1, wraps: false)
+        pomodoroRoundsStepper.target = self
+        pomodoroRoundsStepper.action = #selector(pomodoroRoundsStepperChanged)
+
+        let focusLabel = label("Focus")
+        focusLabel.alignment = .right
+        let breakLabel = label("Break")
+        breakLabel.alignment = .right
+        let roundsLabel = label("Rounds")
+        roundsLabel.alignment = .right
+
+        let grid = NSGridView(views: [
+            [focusLabel, pomodoroFocusField, pomodoroFocusStepper, label("min")],
+            [breakLabel, pomodoroBreakField, pomodoroBreakStepper, label("min")],
+            [roundsLabel, pomodoroRoundsField, pomodoroRoundsStepper, NSView()]
+        ])
+        grid.rowSpacing = 6
+        grid.columnSpacing = 6
+        grid.column(at: 0).xPlacement = .trailing
+        customRow = grid
+
+        pane.addArrangedSubview(customRow)
+
+        // Defaults: 25 / 5 / 4
+        pomodoroFocusField.integerValue = 25
+        pomodoroFocusStepper.integerValue = 25
+        pomodoroBreakField.integerValue = 5
+        pomodoroBreakStepper.integerValue = 5
+        pomodoroRoundsField.integerValue = 4
+        pomodoroRoundsStepper.integerValue = 4
+
+        // Restore saved preset
+        let savedPreset = UserDefaults.standard.integer(forKey: "pomodoroPreset")
+        let presetIndex = (savedPreset >= 0 && savedPreset < presetPopup.numberOfItems) ? savedPreset : 0
+        presetPopup.selectItem(at: presetIndex)
+        applyPreset(at: presetIndex, writeFields: true)
+        customRow.isHidden = presetIndex != 4
+
+        return pane
+    }
+
+    private func buildUntilPane() -> NSView {
+        let pane = NSStackView()
+        pane.orientation = .vertical
+        pane.alignment = .leading
+        pane.spacing = 8
+
+        // A large, borderless clock: click the hour or minutes and type, or use the arrow keys
+        untilPicker = NSDatePicker()
+        untilPicker.datePickerStyle = .textField
+        untilPicker.datePickerElements = .hourMinute
+        untilPicker.isBezeled = false
+        untilPicker.isBordered = false
+        untilPicker.drawsBackground = false
+        untilPicker.font = NSFont.monospacedDigitSystemFont(ofSize: 30, weight: .medium)
+        untilPicker.dateValue = nextWholeHour()
+        untilPicker.target = self
+        untilPicker.action = #selector(untilPickerChanged)
+
+        untilRelativeLabel = NSTextField(labelWithString: "")
+        untilRelativeLabel.font = NSFont.systemFont(ofSize: 13)
+        untilRelativeLabel.textColor = .secondaryLabelColor
+
+        let timeRow = NSStackView(views: [untilPicker, untilRelativeLabel])
+        timeRow.orientation = .horizontal
+        timeRow.alignment = .firstBaseline
+        timeRow.spacing = 10
+        pane.addArrangedSubview(timeRow)
+
+        let nudges = NSStackView()
+        nudges.orientation = .horizontal
+        nudges.spacing = 6
+        for (title, minutes) in [("−15 min", -15), ("+15 min", 15), ("+1 hr", 60)] {
+            let b = NSButton(title: title, target: self, action: #selector(nudgeUntil(_:)))
+            b.bezelStyle = .rounded
+            b.controlSize = .small
+            b.tag = minutes
+            nudges.addArrangedSubview(b)
+        }
+        pane.addArrangedSubview(nudges)
+        updateUntilRelative()
+        return pane
+    }
+
+    /// Resize the window to fit its content, keeping the top edge in place.
+    private func resizeWindowToFit() {
+        guard let w = window, let content = w.contentView else { return }
+        let top = w.frame.maxY
+        content.layoutSubtreeIfNeeded()
+        let fitting = content.fittingSize
+        w.setContentSize(NSSize(width: 480, height: fitting.height))
+        if w.isVisible { w.setFrameTopLeftPoint(NSPoint(x: w.frame.minX, y: top)) }
+    }
+
     // MARK: - Helpers
 
     private func sectionTitle(_ text: String) -> NSTextField {
+        return sectionHeader(text)
+    }
+
+    private func sectionHeader(_ text: String) -> NSTextField {
         let l = NSTextField(labelWithString: text)
-        l.font = NSFont.systemFont(ofSize: 13, weight: .bold)
+        l.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
         l.textColor = .secondaryLabelColor
         return l
     }
@@ -383,6 +669,53 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         l.font = NSFont.systemFont(ofSize: 11)
         l.textColor = .secondaryLabelColor
         return l
+    }
+
+    private func wrappingCaption(_ text: String) -> NSTextField {
+        let l = NSTextField(wrappingLabelWithString: text)
+        l.font = NSFont.systemFont(ofSize: 11)
+        l.textColor = .secondaryLabelColor
+        l.preferredMaxLayoutWidth = 400
+        l.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return l
+    }
+
+    private func card(_ content: NSView) -> NSView {
+        let box = NSBox()
+        box.boxType = .custom
+        box.cornerRadius = 10
+        box.borderWidth = 0.5
+        box.borderColor = NSColor.separatorColor
+        box.fillColor = NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(white: 1, alpha: 0.05)
+                : NSColor(white: 0, alpha: 0.035)
+        }
+        box.contentViewMargins = .zero
+        box.titlePosition = .noTitle
+        box.translatesAutoresizingMaskIntoConstraints = false
+
+        content.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(content)
+        NSLayoutConstraint.activate([
+            content.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 14),
+            content.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -14),
+            content.topAnchor.constraint(equalTo: box.topAnchor, constant: 12),
+            content.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -12)
+        ])
+        return box
+    }
+
+    private func fullWidth(_ view: NSView, in stack: NSStackView) {
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    }
+
+    private func separator() -> NSBox {
+        let box = NSBox()
+        box.boxType = .separator
+        box.translatesAutoresizingMaskIntoConstraints = false
+        return box
     }
 
     private func label(_ text: String) -> NSTextField {
@@ -424,6 +757,337 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         return s
     }
 
+    // MARK: - Mode tabs
+
+    private var currentMode: Int { modeTabs.selectedSegment }
+
+    @objc private func modeChanged() {
+        UserDefaults.standard.set(currentMode, forKey: "launcherMode")
+        applyModeVisibility()
+        refreshStart()
+        resizeWindowToFit()
+    }
+
+    private func applyModeVisibility() {
+        let mode = currentMode
+        timerPane.isHidden = mode != 0
+        pomodoroPane.isHidden = mode != 1
+        untilPane.isHidden = mode != 2
+        switch mode {
+        case 0: durationHeader?.stringValue = "How long"
+        case 1: durationHeader?.stringValue = "Rounds"
+        case 2: durationHeader?.stringValue = "Lock until"
+        default: break
+        }
+    }
+
+    // MARK: - Lock-in options
+
+    private var lockMode: Int { lockModePopup.indexOfSelectedItem }
+
+    private func icon16(_ image: NSImage) -> NSImage {
+        let copy = image.copy() as! NSImage
+        copy.size = NSSize(width: 16, height: 16)
+        return copy
+    }
+
+    private func populateAppPopup(_ popup: NSPopUpButton) {
+        popup.removeAllItems()
+        let running = NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular
+                && $0.bundleIdentifier != nil
+                && $0.bundleIdentifier != Bundle.main.bundleIdentifier
+        }
+        let sorted = running.sorted {
+            ($0.localizedName ?? "").localizedCaseInsensitiveCompare($1.localizedName ?? "") == .orderedAscending
+        }
+        for app in sorted {
+            guard let bundleID = app.bundleIdentifier else { continue }
+            let item = NSMenuItem(title: app.localizedName ?? bundleID, action: nil, keyEquivalent: "")
+            item.representedObject = bundleID
+            if let icon = app.icon { item.image = icon16(icon) }
+            popup.menu?.addItem(item)
+        }
+        popup.menu?.addItem(.separator())
+        let other = NSMenuItem(title: "Other…", action: nil, keyEquivalent: "")
+        popup.menu?.addItem(other)
+    }
+
+    private func populateBrowserPopup() {
+        browserPopup.removeAllItems()
+        var anyInstalled = false
+        for browser in SupportedBrowser.all {
+            guard NSWorkspace.shared.urlForApplication(withBundleIdentifier: browser.bundleID) != nil else { continue }
+            anyInstalled = true
+            let item = NSMenuItem(title: browser.name, action: nil, keyEquivalent: "")
+            item.representedObject = browser.bundleID
+            let icon = NSWorkspace.shared.icon(forFile: NSWorkspace.shared
+                .urlForApplication(withBundleIdentifier: browser.bundleID)!.path)
+            item.image = icon16(icon)
+            browserPopup.menu?.addItem(item)
+        }
+        if !anyInstalled {
+            siteField.isEnabled = false
+            browserPopup.isEnabled = false
+        }
+    }
+
+    private func restoreLockInDefaults() {
+        let defaults = UserDefaults.standard
+        let mode = defaults.integer(forKey: "lockMode")
+        if mode == 2 {
+            lockModePopup.selectItem(at: 1)
+        } else if mode == 0 || mode == 1 {
+            lockModePopup.selectItem(at: mode)
+        } else {
+            lockModePopup.selectItem(at: 0)
+        }
+
+        // Apps: prefer the new list, fall back to the old single value.
+        var savedApps = defaults.stringArray(forKey: "lockApps") ?? []
+        let neverSaved = defaults.object(forKey: "lockApps") == nil
+        if neverSaved {
+            // First run since apps and websites were merged into one mode: keep only what the old
+            // mode used, so an old "One app" choice doesn't suddenly allow an old website too
+            if mode == 2 {
+                defaults.set([String](), forKey: "lockApps")
+            } else {
+                if let oldApp = defaults.string(forKey: "lockApp") { savedApps = [oldApp] }
+                defaults.removeObject(forKey: "lockSite")
+            }
+        }
+        // Skip apps that have since been removed, so a row doesn't quietly pick some other app.
+        // No rows is fine (websites only); a brand-new setup starts with one row.
+        let available = savedApps.filter {
+            !NSRunningApplication.runningApplications(withBundleIdentifier: $0).isEmpty
+                || NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil
+        }
+        for appID in available {
+            addAppRow(selecting: appID)
+        }
+        if available.isEmpty && neverSaved && mode != 2 {
+            addAppRowFromButton()
+        }
+
+        if let browserID = defaults.string(forKey: "lockBrowser") {
+            for item in browserPopup.itemArray {
+                if (item.representedObject as? String) == browserID {
+                    browserPopup.select(item)
+                    break
+                }
+            }
+        }
+        if let site = defaults.string(forKey: "lockSite") {
+            siteField.stringValue = site
+        }
+    }
+
+    private func selectAppItem(_ popup: NSPopUpButton, bundleID: String) -> Bool {
+        for item in popup.itemArray {
+            if (item.representedObject as? String) == bundleID {
+                popup.select(item)
+                return true
+            }
+        }
+        return false
+    }
+
+    private func insertAppItem(_ popup: NSPopUpButton, bundleID: String, name: String, icon: NSImage?) {
+        let item = NSMenuItem(title: name, action: nil, keyEquivalent: "")
+        item.representedObject = bundleID
+        if let icon = icon { item.image = icon16(icon) }
+        // Insert above the separator (which is the second-to-last item)
+        let count = popup.numberOfItems
+        let insertIndex = max(0, count - 2)
+        popup.menu?.insertItem(item, at: insertIndex)
+    }
+
+    private func refreshLockInRows() {
+        let mode = lockMode
+        appsSection.isHidden = mode != 1
+        addAppButton.isEnabled = appRowsStack.arrangedSubviews.count < 8
+        websitesSection.isHidden = mode != 1
+        siteRow.isHidden = mode != 1
+        siteHint.isHidden = mode != 1
+        resizeWindowToFit()
+    }
+
+    @objc private func lockModeChanged() {
+        UserDefaults.standard.set(lockMode, forKey: "lockMode")
+        refreshLockInRows()
+        refreshStart()
+
+        if lockMode != 0 && !AXIsProcessTrusted() && !axAskedThisLaunch {
+            axAskedThisLaunch = true
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = "Block swiping to full-screen apps?"
+            alert.informativeText = "During focus, FocusLock can take other apps out of full screen so you can't swipe over to them, and put them back when focus ends. This needs Accessibility access for FocusLock.\n\nWithout it, lock-in still works, but full-screen apps can be peeked at with a swipe."
+            alert.addButton(withTitle: "Allow…")
+            alert.addButton(withTitle: "Not Now")
+            alert.beginSheetModal(for: window) { response in
+                if response == .alertFirstButtonReturn {
+                    _ = AXIsProcessTrustedWithOptions(
+                        [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+                }
+            }
+        }
+    }
+
+    @objc private func appChanged(_ sender: NSPopUpButton) {
+        let item = sender.selectedItem
+        if item?.title == "Other…" {
+            chooseOtherApp(sender)
+            return
+        }
+        saveLockApps()
+        refreshStart()
+    }
+
+    private func chooseOtherApp(_ popup: NSPopUpButton) {
+        let previous = popup.selectedItem
+        let panel = NSOpenPanel()
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowedContentTypes = [.application]
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.begin { [weak self] response in
+            guard let self = self else { return }
+            if response == .OK, let url = panel.url {
+                let name = FileManager.default.displayName(atPath: url.path)
+                    .replacingOccurrences(of: ".app", with: "")
+                let bundleID = Bundle(url: url)?.bundleIdentifier ?? ""
+                if !bundleID.isEmpty {
+                    if !self.selectAppItem(popup, bundleID: bundleID) {
+                        self.insertAppItem(popup, bundleID: bundleID, name: name,
+                                           icon: NSWorkspace.shared.icon(forFile: url.path))
+                        _ = self.selectAppItem(popup, bundleID: bundleID)
+                    }
+                    self.saveLockApps()
+                }
+                self.refreshStart()
+            } else {
+                // Cancel: reselect the previously selected app
+                if let prev = previous {
+                    popup.select(prev)
+                }
+            }
+        }
+    }
+
+    @objc private func browserChanged() {
+        if let bundleID = browserPopup.selectedItem?.representedObject as? String {
+            UserDefaults.standard.set(bundleID, forKey: "lockBrowser")
+        }
+        refreshStart()
+    }
+
+    private var selectedBrowserBundleID: String? {
+        browserPopup.selectedItem?.representedObject as? String
+    }
+
+    // MARK: - App rows
+
+    private var appPopups: [NSPopUpButton] {
+        appRowsStack.arrangedSubviews.compactMap { ($0 as? NSStackView)?.arrangedSubviews.first as? NSPopUpButton }
+    }
+
+    /// The chosen bundle ids in row order, de-duplicated.
+    private func chosenAppBundleIDs() -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for popup in appPopups {
+            guard let id = popup.selectedItem?.representedObject as? String else { continue }
+            if seen.insert(id).inserted { result.append(id) }
+        }
+        return result
+    }
+
+    private func saveLockApps() {
+        UserDefaults.standard.set(chosenAppBundleIDs(), forKey: "lockApps")
+    }
+
+    @objc private func addAppRowFromButton() {
+        guard appRowsStack.arrangedSubviews.count < 8 else { return }
+        // Pick the first running app not already chosen.
+        let chosen = Set(chosenAppBundleIDs())
+        var pick: String?
+        for app in NSWorkspace.shared.runningApplications {
+            guard app.activationPolicy == .regular,
+                  let id = app.bundleIdentifier,
+                  id != Bundle.main.bundleIdentifier,
+                  !chosen.contains(id) else { continue }
+            pick = id
+            break
+        }
+        addAppRow(selecting: pick)
+    }
+
+    private func addAppRow(selecting bundleID: String?) {
+        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
+        popup.target = self
+        popup.action = #selector(appChanged(_:))
+        populateAppPopup(popup)
+
+        if let id = bundleID {
+            if !selectAppItem(popup, bundleID: id) {
+                if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
+                    let name = FileManager.default.displayName(atPath: url.path)
+                        .replacingOccurrences(of: ".app", with: "")
+                    insertAppItem(popup, bundleID: id, name: name,
+                                  icon: NSWorkspace.shared.icon(forFile: url.path))
+                    _ = selectAppItem(popup, bundleID: id)
+                }
+            }
+        }
+
+        let remove = NSButton(title: "", target: self, action: #selector(removeAppRow(_:)))
+        remove.isBordered = false
+        remove.image = NSImage(systemSymbolName: "minus.circle.fill", accessibilityDescription: "Remove app")
+        remove.contentTintColor = .secondaryLabelColor
+        remove.setAccessibilityLabel("Remove app")
+        remove.setContentHuggingPriority(.required, for: .horizontal)
+
+        popup.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        popup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let row = NSStackView(views: [popup, remove])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.distribution = .fill   // let the popup take the spare width
+        row.spacing = 8
+        appRowsStack.addArrangedSubview(row)
+        fullWidth(row, in: appRowsStack)
+
+        saveLockApps()
+        refreshLockInRows()
+    }
+
+    @objc private func removeAppRow(_ sender: NSButton) {
+        guard let row = sender.superview as? NSStackView else { return }
+        appRowsStack.removeArrangedSubview(row)
+        row.removeFromSuperview()
+        saveLockApps()
+        refreshLockInRows()
+        refreshStart()
+    }
+
+    /// Splits the site field on commas/whitespace, normalises each, de-duplicates.
+    /// Returns nil if any entry is invalid.
+    private func chosenDomains() -> [String]? {
+        let parts = siteField.stringValue
+            .components(separatedBy: CharacterSet(charactersIn: ", \t\n\r"))
+            .filter { !$0.isEmpty }
+        var seen = Set<String>()
+        var result: [String] = []
+        for part in parts {
+            guard let domain = LockIn.normaliseDomain(part) else { return nil }
+            if seen.insert(domain).inserted { result.append(domain) }
+        }
+        return result
+    }
+
     // MARK: - Code
 
     private func readSavedCode() -> String? {
@@ -446,6 +1110,7 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
             codeLabel.textColor = .secondaryLabelColor
             copyButton.isEnabled = false
         }
+        codeDotsLabel?.isHidden = !codeLabel.isHidden
     }
 
     private func formatCode(_ code: String) -> String {
@@ -460,6 +1125,17 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         let firstLine = blocks.prefix(4).joined(separator: " ")
         let secondLine = blocks.dropFirst(4).joined(separator: " ")
         return secondLine.isEmpty ? firstLine : firstLine + "\n" + secondLine
+    }
+
+    private func setCodeVisible(_ visible: Bool) {
+        codeLabel.isHidden = !visible
+        codeDotsLabel?.isHidden = visible
+        codeShowButton.title = visible ? "Hide" : "Show"
+        resizeWindowToFit()
+    }
+
+    @objc private func toggleCodeVisibility() {
+        setCodeVisible(codeLabel.isHidden)
     }
 
     @objc private func copyCode() {
@@ -524,26 +1200,22 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
             selectedMinutes = 30
             previousSegment = 0
             durationSegments.setLabel("Custom…", forSegment: 3)
-            refreshDuration()
+            refreshStart()
         case 1:
             selectedMinutes = 60
             previousSegment = 1
             durationSegments.setLabel("Custom…", forSegment: 3)
-            refreshDuration()
+            refreshStart()
         case 2:
             selectedMinutes = 120
             previousSegment = 2
             durationSegments.setLabel("Custom…", forSegment: 3)
-            refreshDuration()
+            refreshStart()
         case 3:
             presentCustomSheet()
         default:
             break
         }
-    }
-
-    private func refreshDuration() {
-        durationButton.title = "Lock for " + durationText(selectedMinutes)
     }
 
     private func durationText(_ total: Int) -> String {
@@ -554,12 +1226,6 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         if m > 0 { parts.append("\(m) min") }
         if parts.isEmpty { parts.append("0 min") }
         return parts.joined(separator: " ")
-    }
-
-    @objc private func startDurationLock() {
-        let total = selectedMinutes
-        guard total >= 1 && total <= 12 * 60 else { return }
-        startLock(seconds: total * 60)
     }
 
     // MARK: - Custom duration sheet
@@ -684,13 +1350,16 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
             refreshSheetValidation()
         } else if field === pomodoroFocusField {
             pomodoroFocusStepper.integerValue = pomodoroFocus
-            refreshPomodoro()
+            refreshStart()
         } else if field === pomodoroBreakField {
             pomodoroBreakStepper.integerValue = pomodoroBreak
-            refreshPomodoro()
+            refreshStart()
         } else if field === pomodoroRoundsField {
             pomodoroRoundsStepper.integerValue = pomodoroRounds
-            refreshPomodoro()
+            refreshStart()
+        } else if field === siteField {
+            UserDefaults.standard.set(siteField.stringValue, forKey: "lockSite")
+            refreshStart()
         }
     }
 
@@ -701,7 +1370,7 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         durationSegments.setLabel("Custom: " + durationText(total), forSegment: 3)
         durationSegments.selectedSegment = 3
         previousSegment = 3
-        refreshDuration()
+        refreshStart()
         endCustomSheet()
     }
 
@@ -725,43 +1394,38 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
 
     @objc private func pomodoroFocusStepperChanged() {
         pomodoroFocusField.integerValue = pomodoroFocusStepper.integerValue
-        refreshPomodoro()
+        refreshStart()
     }
 
     @objc private func pomodoroBreakStepperChanged() {
         pomodoroBreakField.integerValue = pomodoroBreakStepper.integerValue
-        refreshPomodoro()
+        refreshStart()
     }
 
     @objc private func pomodoroRoundsStepperChanged() {
         pomodoroRoundsField.integerValue = pomodoroRoundsStepper.integerValue
-        refreshPomodoro()
+        refreshStart()
     }
 
-    private func refreshPomodoro() {
-        let f = pomodoroFocus
-        let b = pomodoroBreak
-        let r = pomodoroRounds
-        let total = r * f + (r - 1) * b
-        let tooLong = total > 12 * 60
-        pomodoroButton.isEnabled = !tooLong
-        if tooLong {
-            pomodoroCaption.stringValue = "Too long: 12 hours max"
-            return
-        }
-        let end = Date().addingTimeInterval(TimeInterval(total * 60))
-        let formatter = DateFormatter()
-        formatter.dateFormat = "h:mm a"
-        let roundsText = r == 1 ? "1 round" : "\(r) rounds"
-        pomodoroCaption.stringValue = "\(roundsText) · \(durationText(total)) · ends \(formatter.string(from: end))"
+    @objc private func presetChanged() {
+        let index = presetPopup.indexOfSelectedItem
+        UserDefaults.standard.set(index, forKey: "pomodoroPreset")
+        applyPreset(at: index, writeFields: true)
+        customRow.isHidden = index != 4
+        refreshStart()
+        resizeWindowToFit()
     }
 
-    @objc private func startPomodoro() {
-        let f = pomodoroFocus
-        let b = pomodoroBreak
-        let r = pomodoroRounds
-        guard r * f + (r - 1) * b <= 12 * 60 else { return }
-        startLock(arguments: ["pomodoro", "\(f)/\(b)x\(r)"])
+    /// Writes the preset's numbers into the fields/steppers (index 4 = Custom, no-op).
+    private func applyPreset(at index: Int, writeFields: Bool) {
+        guard writeFields, index >= 0 && index < Self.pomodoroPresets.count else { return }
+        let preset = Self.pomodoroPresets[index]
+        pomodoroFocusField.integerValue = preset.focus
+        pomodoroFocusStepper.integerValue = preset.focus
+        pomodoroBreakField.integerValue = preset.breakMinutes
+        pomodoroBreakStepper.integerValue = preset.breakMinutes
+        pomodoroRoundsField.integerValue = preset.rounds
+        pomodoroRoundsStepper.integerValue = preset.rounds
     }
 
     // MARK: - Pomodoro suggestions
@@ -1058,7 +1722,20 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         pomodoroBreakStepper.integerValue = preset.breakMinutes
         pomodoroRoundsField.integerValue = preset.rounds
         pomodoroRoundsStepper.integerValue = preset.rounds
-        refreshPomodoro()
+
+        // Select the matching preset in the popup (match on focus/break/rounds).
+        var matched = 4
+        for (i, p) in Self.pomodoroPresets.enumerated() {
+            if p.focus == preset.focus && p.breakMinutes == preset.breakMinutes && p.rounds == preset.rounds {
+                matched = i
+                break
+            }
+        }
+        presetPopup.selectItem(at: matched)
+        UserDefaults.standard.set(matched, forKey: "pomodoroPreset")
+        customRow.isHidden = matched != 4
+        refreshStart()
+        resizeWindowToFit()
 
         suggestionsWindow?.close()
         window.makeKeyAndOrderFront(nil)
@@ -1090,41 +1767,162 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     @objc private func untilPickerChanged() {
-        refreshUntil()
+        refreshStart()
     }
 
-    private func refreshUntil() {
-        guard let target = nextOccurrence(of: untilPicker.dateValue) else {
-            untilButton.isEnabled = false
-            untilCaption.stringValue = ""
-            return
-        }
-        let seconds = Int(target.timeIntervalSinceNow)
-        let valid = seconds >= 60 && seconds <= 12 * 3600
-
-        let formatter = DateFormatter()
-        formatter.dateFormat = "h:mm a"
-        untilButton.title = "Lock until " + formatter.string(from: target)
-        untilButton.isEnabled = valid
-
-        if valid {
-            untilCaption.stringValue = "in " + durationText(max(1, seconds / 60))
-        } else {
-            untilCaption.stringValue = "More than 12 hours away."
-        }
+    /// Moves the end time by the button's tag in minutes, landing on a multiple of 5
+    @objc private func nudgeUntil(_ sender: NSButton) {
+        guard let current = nextOccurrence(of: untilPicker.dateValue) else { return }
+        var target = current.addingTimeInterval(TimeInterval(sender.tag * 60))
+        let cal = Calendar.current
+        let minute = cal.component(.minute, from: target)
+        target = target.addingTimeInterval(TimeInterval(-(minute % 5) * 60))
+        // Not in the past, and no more than 12 hours ahead (the lock's limit)
+        let earliest = Date().addingTimeInterval(5 * 60)
+        if target < earliest { target = earliest }
+        if target > Date().addingTimeInterval(12 * 3600) { return }
+        untilPicker.dateValue = target
+        refreshStart()
     }
 
-    @objc private func startUntilLock() {
-        guard let target = nextOccurrence(of: untilPicker.dateValue) else { return }
-        let seconds = Int(target.timeIntervalSinceNow)
-        guard seconds >= 60 && seconds <= 12 * 3600 else { return }
-        startLock(seconds: seconds)
+    /// "today · in 2 hr 5 min" / "tomorrow · in 9 hrs" next to the clock
+    private func updateUntilRelative() {
+        guard let label = untilRelativeLabel,
+              let target = nextOccurrence(of: untilPicker.dateValue) else { return }
+        let minutes = max(1, Int((target.timeIntervalSinceNow / 60).rounded(.up)))
+        let day = Calendar.current.isDateInToday(target) ? "today" : "tomorrow"
+        label.stringValue = "\(day) · in \(durationText(minutes))"
+    }
+
+    // MARK: - Start caption / button
+
+    /// Sets startCaption and startButton.isEnabled for the current mode.
+    private func refreshStart() {
+        let (text, enabled) = startStatus()
+        updateUntilRelative()
+        startCaption.stringValue = text
+        startButton.isEnabled = enabled
+    }
+
+    private func startStatus() -> (String, Bool) {
+        let mode = currentMode
+        var text = ""
+        var enabled = true
+
+        switch mode {
+        case 0:
+            // Timer
+            let end = Date().addingTimeInterval(TimeInterval(selectedMinutes * 60))
+            let formatter = DateFormatter()
+            formatter.dateFormat = "h:mm a"
+            text = "Ends \(formatter.string(from: end))"
+        case 1:
+            // Pomodoro
+            let f = pomodoroFocus
+            let b = pomodoroBreak
+            let r = pomodoroRounds
+            let total = r * f + (r - 1) * b
+            if total > 12 * 60 {
+                text = "Too long: 12 hours max"
+                enabled = false
+            } else {
+                let end = Date().addingTimeInterval(TimeInterval(total * 60))
+                let formatter = DateFormatter()
+                formatter.dateFormat = "h:mm a"
+                let roundsText = r == 1 ? "1 round" : "\(r) rounds"
+                text = "\(roundsText) · \(durationText(total)) · ends \(formatter.string(from: end))"
+            }
+        case 2:
+            // Until
+            if let target = nextOccurrence(of: untilPicker.dateValue) {
+                let seconds = Int(target.timeIntervalSinceNow)
+                let valid = seconds >= 60 && seconds <= 12 * 3600
+                let formatter = DateFormatter()
+                formatter.dateFormat = "h:mm a"
+                if valid {
+                    text = "Ends \(formatter.string(from: target)) · in \(durationText(max(1, seconds / 60)))"
+                } else {
+                    text = "More than 12 hours away."
+                    enabled = false
+                }
+            } else {
+                text = ""
+                enabled = false
+            }
+        default:
+            break
+        }
+
+        // Lock-in checks apply to every mode.
+        if enabled && lockMode == 1 {
+            if let domains = chosenDomains() {
+                let hasApp = !chosenAppBundleIDs().isEmpty
+                if !hasApp && domains.isEmpty {
+                    text = "Pick an app or a website"
+                    enabled = false
+                } else if !domains.isEmpty && selectedBrowserBundleID == nil {
+                    text = "No supported browser installed"
+                    enabled = false
+                }
+            } else {
+                text = "Check the website list"
+                enabled = false
+            }
+        }
+
+        return (text, enabled)
     }
 
     // MARK: - Start lock
 
-    private func startLock(seconds: Int) {
-        startLock(arguments: ["start", "\(seconds)s"])
+    /// Builds the lock-in arguments for the current stay-in mode, or nil if invalid.
+    private func lockInArguments() -> [String]? {
+        guard lockMode == 1 else { return [] }
+        guard let domains = chosenDomains() else { return nil }
+        var args: [String] = []
+        var listed = Set<String>()
+        for id in chosenAppBundleIDs() {
+            args.append("--app")
+            args.append(id)
+            listed.insert(id)
+        }
+        if !domains.isEmpty {
+            guard let browserID = selectedBrowserBundleID else { return nil }
+            if !listed.contains(browserID) {
+                args.append("--app")
+                args.append(browserID)
+            }
+            for domain in domains {
+                args.append("--site")
+                args.append(domain)
+            }
+        }
+        return args
+    }
+
+    @objc private func start() {
+        var args: [String]
+        switch currentMode {
+        case 0:
+            args = ["start", "\(selectedMinutes * 60)s"]
+        case 1:
+            let f = pomodoroFocus
+            let b = pomodoroBreak
+            let r = pomodoroRounds
+            guard r * f + (r - 1) * b <= 12 * 60 else { return }
+            args = ["pomodoro", "\(f)/\(b)x\(r)"]
+        case 2:
+            guard let target = nextOccurrence(of: untilPicker.dateValue) else { return }
+            let seconds = Int(target.timeIntervalSinceNow)
+            guard seconds >= 60 && seconds <= 12 * 3600 else { return }
+            args = ["start", "\(seconds)s"]
+        default:
+            return
+        }
+
+        guard let lockIn = lockInArguments() else { return }
+        args.append(contentsOf: lockIn)
+        startLock(arguments: args)
     }
 
     private func startLock(arguments: [String]) {

@@ -1,6 +1,6 @@
 # FocusLock
 
-Locks your Mac's screen for a set time so the only thing you can use is Spotify's playback controls.
+Locks your Mac for a set time: either the whole screen, so the only thing you can use is Spotify's playback controls, or everything except the apps and websites you choose.
 
 ![FocusLock lock screen](screenshots/lock-screen.jpg)
 
@@ -11,11 +11,13 @@ The core idea is accountability. You give your 40-digit emergency code to someon
 ## Features
 
 - Lock for 30 min, 1 hr, 2 hrs, a custom length, or until a set time. A lock can be up to 12 hours.
-- Pomodoro mode: locked focus blocks (25 min by default) with short breaks in between. Your Mac is unlocked during a break, with a small countdown in the corner, and locks again when the break ends.
+- Pomodoro mode: locked focus blocks (25 min by default) with short breaks in between. Your Mac is unlocked during a break, with a small panel in the corner showing the countdown, and locks again when the break ends. Ending or changing a session during a break still needs the code.
+- Lock focus to chosen apps and websites: instead of locking the whole screen, a timer, "until" or Pomodoro lock can keep you in several apps (other apps are hidden and you're sent back if you switch) and limit Safari, Chrome, Arc, Brave, Edge or Vivaldi to a list of websites (tabs on other sites are sent back to an allowed one; subdomains count, so google.com allows all of Google). A floating timer bar shows the time left as a ring, the current track and album art, and takes your code if you need out; it collapses to a small pill. With Accessibility access, other apps' full-screen windows are taken out of full screen during focus, so you can't swipe over to them, and put back afterwards. This mode is softer than the full lock: macOS only lets FocusLock block Cmd-Tab while its own window is in front.
 - Pomodoro suggestions: presets drawn from break-taking research (classic 25/5, short 12/3 sprints, 50/10 deep work, 52/17), each labelled with how strong its evidence is. A "See research" page summarises the studies and links to each source.
 - Full-screen lock on every display that blocks Cmd-Tab, Force Quit, the Dock and the menu bar.
 - Spotify play, pause, skip and volume controls, with the album art as the background.
-- Click the timer to switch between the countdown and the clock.
+- A progress bar under the countdown and the current time in the corner. Click the timer to switch between the countdown and the clock.
+- The launcher reopens when a lock ends, ready for the next one.
 - Battery indicator.
 - Runs as a LaunchAgent, so a lock is designed to come back after a restart or logout.
 - Built-in help tutorial.
@@ -35,6 +37,7 @@ The core idea is accountability. You give your 40-digit emergency code to someon
 ## One-time setup
 
 - **Spotify control:** macOS asks for permission to control Spotify. You can also use the button on the last page of the tutorial.
+- **Accessibility (optional):** for app and website locks, so FocusLock can take other apps out of full screen while you focus. The launcher asks the first time you pick that mode, or use the button in the tutorial.
 - **Full Disk Access for text unlock:** go to System Settings > Privacy & Security > Full Disk Access and add FocusLock. This is needed only to read incoming messages from the local Messages database.
 
 ## Privacy
@@ -43,7 +46,7 @@ Everything stays on your Mac. FocusLock reads new messages from the local Messag
 
 ## Command line
 
-The app bundle includes a CLI at `FocusLock.app/Contents/Resources/focuslock`. `focuslock unlock` needs no code; it is meant for unlocking over SSH from another machine, since Terminal is blocked while locked.
+The app bundle includes a CLI at `FocusLock.app/Contents/Resources/focuslock`. `focuslock unlock` needs the code (pass it as an argument or type it when asked), so it can't be used to skip a Pomodoro break; it also works over SSH from another machine, since Terminal is blocked while locked.
 
 ```
 Usage:
@@ -51,12 +54,15 @@ Usage:
   focuslock DURATION         Shorthand for start
   focuslock until TIME       Lock until a clock time (e.g. 10pm, 10:30pm, 22:00)
   focuslock TIME             Shorthand, when TIME has am/pm or a colon
-  focuslock unlock           Emergency unlock
+  focuslock unlock [CODE]    Emergency unlock (needs the code)
   focuslock status           Show lock status
   focuslock passcode         Generate a new 40-digit passcode
   focuslock textphrase       Set a phrase that unlocks when texted
   focuslock textphrase off   Disable text-message unlock
   focuslock pomodoro [25/5x4]  Focus/break rounds (minutes; s suffix for seconds)
+  Add --app APP (repeatable) to stay in chosen apps, and --site DOMAIN
+  (repeatable, needs a browser in --app) to limit browsers to those websites
+  (works with start, until and pomodoro).
   focuslock setup            Run the Spotify permission setup
   focuslock help             Show this help
 ```
