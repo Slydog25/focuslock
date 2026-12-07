@@ -1,0 +1,88 @@
+# Build, sign, notarize and publish FocusLock.dmg when a version tag (v1.2.3) is pushed.
+# Run it by hand from the Actions tab to build a DMG as a workflow artifact without releasing.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # tags and full history, for the version and build number
+
+      - name: Import Developer ID certificate
+        id: cert
+        env:
+          CERT_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          if [ -z "$CERT_P12" ]; then
+            echo "::warning::MACOS_CERTIFICATE_P12 is not set: building an unsigned (ad-hoc) DMG"
+            exit 0
+          fi
+          KC="$RUNNER_TEMP/signing.keychain-db"
+          KC_PASS=$(uuidgen)
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KC_PASS" "$KC"
+          security set-keychain-settings -lut 3600 "$KC"
+          security unlock-keychain -p "$KC_PASS" "$KC"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+          IDENTITY=$(security find-identity -v -p codesigning "$KC" | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -1)
+          if [ -z "$IDENTITY" ]; then
+            echo "::error::No Developer ID Application identity in MACOS_CERTIFICATE_P12"
+            exit 1
+          fi
+          echo "keychain=$KC" >> "$GITHUB_OUTPUT"
+          echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
+
+      - name: Build and package
+        env:
+          FOCUSLOCK_SIGN_IDENTITY: ${{ steps.cert.outputs.identity }}
+          FOCUSLOCK_KEYCHAIN: ${{ steps.cert.outputs.keychain }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then export FOCUSLOCK_VERSION="${GITHUB_REF_NAME#v}"; fi
+          if [ -n "$FOCUSLOCK_SIGN_IDENTITY" ] && [ -z "$APPLE_APP_PASSWORD" ]; then
+            echo "::warning::APPLE_ID / APPLE_TEAM_ID / APPLE_APP_PASSWORD not set: the DMG is signed but not notarized"
+          fi
+          ./package.sh
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/FocusLock.app/Contents/Info.plist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FocusLock-dmg
+          path: dist/FocusLock.dmg
+
+      - name: Publish GitHub release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/FocusLock.dmg --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/FocusLock.dmg \
+              --title "FocusLock ${GITHUB_REF_NAME#v}" --generate-notes
+          fi
+
+      - name: Remove signing keychain
+        if: always() && steps.cert.outputs.keychain != ''
+        run: security delete-keychain "${{ steps.cert.outputs.keychain }}"
