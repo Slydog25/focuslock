@@ -950,9 +950,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             SessionRecorder.record(files: s.files, start: s.start, end: Date(), outcome: outcome)
             Hooks.run("end", env: ["FOCUSLOCK_OUTCOME": outcome.rawValue,
                                    "FOCUSLOCK_LABEL": SessionInfo.parse(s.files[sessionInfoFile.path]).label ?? ""])
-            if outcome == .completed {
-                UserDefaults.standard.set(true, forKey: "reflectPending")
-            }
         }
         if let token = token { NetBlock.sendUnlock(token) }
         fullScreenExitGeneration += 1

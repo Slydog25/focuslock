@@ -113,17 +113,6 @@ enum HistoryStore {
         }
     }
 
-    /// Adds a reflection to the most recent session.
-    static func rateLast(_ rating: Int, note: String?) throws {
-        var list = load()
-        guard !list.isEmpty else { throw FeatureError.invalid("No sessions yet") }
-        list[list.count - 1].rating = min(max(rating, 1), 3)
-        if let n = note?.trimmingCharacters(in: .whitespacesAndNewlines), !n.isEmpty { list[list.count - 1].note = String(n.prefix(500)) }
-        let enc = JSONEncoder()
-        let text = list.compactMap { try? enc.encode($0) }.map { String(decoding: $0, as: UTF8.self) }.joined(separator: "\n") + "\n"
-        try writeAtomically(text, to: historyFile)
-    }
-
     static func clear() { try? FileManager.default.removeItem(at: historyFile) }
 }
 
@@ -198,7 +187,7 @@ enum PassStore {
         if left > 0 { return left == 1 ? "1 emergency pass left this week" : "\(left) emergency passes left this week" }
         if let back = p.nextReturn(at: now) {
             let f = DateFormatter()
-            f.dateFormat = "EEE h:mm a"
+            f.dateFormat = "EEE MMM d, h:mm a"
             return "No emergency passes left until \(f.string(from: back))"
         }
         return "No emergency passes left"
@@ -513,12 +502,6 @@ enum FeatureCLI {
                 for x in p.cliArguments { print(x) }
             case "schedule": try schedule(a)
             case "history": history(a)
-            case "reflect":
-                guard let r = a.first.flatMap(Int.init), (1...3).contains(r) else {
-                    fail("Usage: focuslock reflect 1|2|3 [NOTE]  (1 distracted, 2 mixed, 3 focused)")
-                }
-                try HistoryStore.rateLast(r, note: a.dropFirst().joined(separator: " "))
-                print("Saved")
             case "passes": try passes(a)
             case "category":   // used by the CLI: a category's sites and apps
                 guard let c = a.first.flatMap(BlockCategory.find) else {
@@ -706,7 +689,6 @@ enum FeatureCLI {
             }
             var line = "\(f.string(from: Date(timeIntervalSince1970: e.start)))  \(FocusLockCore.describeSpan(e.focusSeconds))  \(e.label ?? e.kind), \(how)"
             if e.attempts > 0 { line += ", \(e.attempts) blocked" }
-            if let r = e.rating { line += ", felt " + ["distracted", "mixed", "focused"][r - 1] }
             print(line)
         }
     }

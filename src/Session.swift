@@ -86,7 +86,6 @@ final class SessionGuard {
                     let start = Date(timeIntervalSince1970: TimeInterval(defaults.integer(forKey: Key.start)))
                     SessionRecorder.record(files: saved, start: start,
                                            end: Date(timeIntervalSince1970: TimeInterval(savedEnd)), outcome: .completed)
-                    defaults.set(true, forKey: "reflectPending")
                 }
                 clearSaved()
                 return nil

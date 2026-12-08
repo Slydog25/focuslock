@@ -69,7 +69,6 @@ Usage:
   focuslock profile list|add|remove      Saved lock setups (focuslock profile add for options)
   focuslock schedule list|add|remove|on|off  Weekly locks that start by themselves
   focuslock history [--all|clear]        Focus time, streak and recent sessions
-  focuslock reflect 1|2|3 [NOTE]         Rate the last session (distracted, mixed, focused)
   focuslock passes [0-3]                 Emergency passes a week (raising takes a week)
   focuslock netblock status|install|uninstall  Website blocker for every browser
   focuslock setup            Run the Spotify permission setup
@@ -997,7 +996,7 @@ main() {
     pomodoro) cmd_pomodoro "$@" ;;
     setup) cmd_setup ;;
     pass) cmd_pass ;;
-    profile|profiles|schedule|schedules|history|reflect|passes|netblock|categories)
+    profile|profiles|schedule|schedules|history|passes|netblock|categories)
       [[ "$cmd" == profiles ]] && cmd=profile
       [[ "$cmd" == schedules ]] && cmd=schedule
       exec "$APP_BIN" --cli "$cmd" "$@" ;;

@@ -327,8 +327,6 @@ struct HistoryEntry: Codable, Equatable {
     var label: String?         // profile or schedule name
     var focusSeconds: Double   // time locked in focus (Pomodoro breaks not counted)
     var attempts: Int = 0      // times a blocked app or site was sent away
-    var rating: Int?           // reflection: 1 distracted, 2 mixed, 3 focused
-    var note: String?
 }
 
 struct HistorySummary: Equatable {
