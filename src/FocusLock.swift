@@ -1687,19 +1687,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             lastOpenAttempt = .distantPast
             // The last window visited leaves the screen on its desktop, with the focus app active
             // but its full-screen window elsewhere. Activating an app that's already in front doesn't
-            // switch desktops, so take the front briefly, then hand it back the way the app-switch
-            // check does (open -b), which does switch to the app's desktop.
+            // switch desktops, so take the front briefly, then bring the focus app's full-screen
+            // window forward the same way the visit pass reaches each window (SkyLight focus, then
+            // the app's Window menu), which does switch desktops.
             let target = focusApp(li)
-            flLog("fullscreen: done, returning to \(target)")
             NSApp.activate(ignoringOtherApps: true)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self = self, self.inLockIn, gen == self.fullScreenExitGeneration else { return }
-                    self.lastOpenAttempt = Date()
-                    let proc = Process()
-                    proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-                    proc.arguments = ["-b", target]
-                    try? proc.run()
+                    self.returnToFocusWindow(target)
                 }
             }
             enforceLockIn(li)
@@ -1769,6 +1765,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 }
             }
         }
+    }
+
+    /// Shows the focus app's full-screen window (switching to its desktop), after the exit pass.
+    private func returnToFocusWindow(_ bundleID: String) {
+        guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID })
+        else { return }
+        let pid = app.processIdentifier
+        guard let fw = FullScreenControl.fullScreenWindows().first(where: { $0.pid == pid }) else {
+            // No full-screen window: an ordinary window is on this desktop already
+            app.activate(options: [.activateAllWindows])
+            flLog("fullscreen: done, \(bundleID) has no full-screen window, activated")
+            return
+        }
+        let wid = fw.windowID
+        let el = FullScreenControl.windowElementsFast(pid: pid, wanted: [wid])[wid]
+        _ = FullScreenControl.focusWindow(pid: pid, windowID: wid, element: el)
+        var shown = blockUntil(0.8) { FullScreenControl.isWindowOnScreen(wid) }
+        var how = "focus"
+        if !shown, let el = el {
+            how = "menu"
+            if FullScreenControl.focusViaWindowMenu(pid: pid, window: el) {
+                shown = blockUntil(1.5) { FullScreenControl.isWindowOnScreen(wid) }
+            }
+        }
+        if !shown, FullScreenControl.focusViaWindowMenuCycling(pid: pid, spaceID: fw.spaceID) {
+            how = "menu-cycle"
+            shown = blockUntil(1.5) { FullScreenControl.isWindowOnScreen(wid) }
+        }
+        flLog("fullscreen: done, return to \(bundleID)#\(wid) shown=\(shown) via=\(how)")
     }
 
     /// Tries the exit methods in order (Accessibility, menu item, keyboard shortcut), stopping at the
