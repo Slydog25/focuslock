@@ -2009,6 +2009,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                         }
                         if !focused { flLog("restore: window menu pressed=\(pressed), still not in front") }
                     }
+                    // The title didn't match a Window menu entry (or the switch didn't take): choose the
+                    // app's other windows from that menu in turn until this one is in front. Leaving a
+                    // full-screen desktop takes a moment, so each choice gets a little longer.
+                    if !focused {
+                        focused = FullScreenControl.focusViaWindowMenuCycling(pid: pid, wait: 1.5) {
+                            _ = FullScreenControl.focusWindow(pid: pid, windowID: wid, element: el)
+                            return inFront()
+                        }
+                        flLog("restore: window menu cycling, in front=\(focused)")
+                    }
                     // After an earlier window went full screen, this one is on a desktop that isn't
                     // showing. Activating the app makes macOS switch to the desktop with its windows,
                     // which focusing one window doesn't always do (Safari, TextEdit, Preview)

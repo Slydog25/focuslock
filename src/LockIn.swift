@@ -1272,6 +1272,12 @@ enum FullScreenControl {
     /// Space), choose each window entry in the app's Window menu in turn until `spaceID` is showing.
     nonisolated static func focusViaWindowMenuCycling(pid: pid_t, spaceID: UInt64) -> Bool {
         guard spaceID != 0 else { return false }
+        return focusViaWindowMenuCycling(pid: pid, wait: 0.8) { activeSpaceID() == spaceID }
+    }
+
+    /// Same, until `reached` holds, waiting up to `wait` seconds after each menu choice.
+    nonisolated static func focusViaWindowMenuCycling(pid: pid_t, wait: TimeInterval,
+                                                     until reached: () -> Bool) -> Bool {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.5)
         func children(_ e: AXUIElement) -> [AXUIElement] {
@@ -1306,8 +1312,8 @@ enum FullScreenControl {
             ? Set((windowsValue as? [AXUIElement] ?? []).map { name(title($0)) }.filter { !$0.isEmpty }) : []
         for item in items[(lastSeparator + 1)...] where !visibleNames.contains(name(title(item))) {
             guard AXUIElementPerformAction(item, kAXPressAction as CFString) == .success else { continue }
-            for _ in 0..<8 {   // up to 0.8 s for the switch
-                if activeSpaceID() == spaceID { return true }
+            for _ in 0..<max(1, Int(wait * 10)) {
+                if reached() { return true }
                 usleep(100_000)
             }
         }
