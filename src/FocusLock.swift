@@ -1685,15 +1685,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             }
             fullScreenExitInProgress = false
             lastOpenAttempt = .distantPast
-            // The last window visited leaves the screen on its desktop. Go to the focus app's window
-            // (switching to its full-screen desktop if it has one), not just activate the app
+            // The last window visited leaves the screen on its desktop, with the focus app active
+            // but its full-screen window elsewhere. Activating an app that's already in front doesn't
+            // switch desktops, so take the front briefly, then hand it back the way the app-switch
+            // check does (open -b), which does switch to the app's desktop.
             let target = focusApp(li)
-            if let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == target }) {
-                let pid = app.processIdentifier
-                if let fw = FullScreenControl.fullScreenWindows().first(where: { $0.pid == pid }) {
-                    _ = FullScreenControl.focusWindow(pid: pid, windowID: fw.windowID, element: nil)
-                } else {
-                    app.activate(options: [.activateAllWindows])
+            flLog("fullscreen: done, returning to \(target)")
+            NSApp.activate(ignoringOtherApps: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self = self, self.inLockIn, gen == self.fullScreenExitGeneration else { return }
+                    self.lastOpenAttempt = Date()
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                    proc.arguments = ["-b", target]
+                    try? proc.run()
                 }
             }
             enforceLockIn(li)
