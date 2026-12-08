@@ -206,13 +206,13 @@ final class TextWatcher {
     private var timer: Timer?
     private var lastRowID: Int64?
     private var running = false
-    private let onMatch: () -> Void
+    private let onMatch: (String) -> Void
     private let onStatus: (Status) -> Void
 
     /// The text phrase hash from when the lock started (see SessionGuard), not the file on disk
     private let expectedHash: String?
 
-    init(expectedHash: String?, onMatch: @escaping () -> Void, onStatus: @escaping (Status) -> Void) {
+    init(expectedHash: String?, onMatch: @escaping (String) -> Void, onStatus: @escaping (Status) -> Void) {
         self.expectedHash = expectedHash
         self.onMatch = onMatch
         self.onStatus = onStatus
@@ -330,7 +330,7 @@ final class TextWatcher {
             sqlite3_bind_int64(stmt, 1, self.lastRowID ?? 0)
 
             var maxSeen = self.lastRowID ?? 0
-            var matched = false
+            var matched: String?
             while sqlite3_step(stmt) == SQLITE_ROW {
                 let rowID = sqlite3_column_int64(stmt, 0)
                 if rowID > maxSeen { maxSeen = rowID }
@@ -351,8 +351,8 @@ final class TextWatcher {
                     }
                 }
                 if let t = text, !t.isEmpty {
-                    if TextWatcher.messageContainsPhrase(t, expectedHash: expected) {
-                        matched = true
+                    if let m = TextWatcher.matchedPhrase(in: t, expectedHash: expected) {
+                        matched = m
                     }
                 }
             }
@@ -364,7 +364,7 @@ final class TextWatcher {
 
             DispatchQueue.main.async {
                 self.onStatus(.on)
-                if matched { self.onMatch() }
+                if let m = matched { self.onMatch(m) }
             }
         }
     }
@@ -373,6 +373,11 @@ final class TextWatcher {
     // message, joined with spaces or with no spaces, hashes to it. Covers the phrase on its own,
     // the code with or without its 5-digit gaps, a doubled paste, and extra words or punctuation.
     static func messageContainsPhrase(_ text: String, expectedHash: String) -> Bool {
+        matchedPhrase(in: text, expectedHash: expectedHash) != nil
+    }
+
+    /// The run of words that hashes to the phrase (see messageContainsPhrase), or nil.
+    static func matchedPhrase(in text: String, expectedHash: String) -> String? {
         let edgePunctuation = CharacterSet.punctuationCharacters.union(.symbols)
         let words = normalisePhrase(text)
             .split(separator: " ")
@@ -385,10 +390,11 @@ final class TextWatcher {
             for j in i..<min(limit, i + 64) {
                 spaced += (j == i ? "" : " ") + words[j]
                 joined += words[j]
-                if sha256Hex(spaced) == expectedHash || sha256Hex(joined) == expectedHash { return true }
+                if sha256Hex(spaced) == expectedHash { return spaced }
+                if sha256Hex(joined) == expectedHash { return joined }
             }
         }
-        return false
+        return nil
     }
 
     private func readExpectedHash() -> String? { expectedHash }
@@ -757,6 +763,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     var exitMethodByPID: [pid_t: String] = [:]
     var termSource: DispatchSourceSignal?
     var nowPlayingInFlight = false
+    // History: blocked apps and sites shown up during this session (kept across relaunches)
+    var blockedAttempts = UserDefaults.standard.integer(forKey: "sessionAttempts")
+    var lastAttemptAt: [String: Date] = [:]
     var lastEnforceLog = ""
 
     // Battery
@@ -852,8 +861,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
         let watcher = TextWatcher(
             expectedHash: session.textHash,
-            onMatch: { [weak self] in
-                Task { @MainActor in self?.cleanupAndExit() }
+            onMatch: { [weak self] phrase in
+                Task { @MainActor in self?.cleanupAndExit(outcome: .text, token: phrase) }
             },
             onStatus: { [weak self] status in
                 Task { @MainActor in self?.updateTextStatus(status) }
@@ -910,9 +919,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }
 
     /// The allowed app to focus: the last allowed app the user was in if it's still allowed,
-    /// else the primary app.
-    func focusApp(_ li: LockIn) -> String {
-        if let last = lastAllowedApp, li.apps.contains(last) { return last }
+    /// else the primary app. In block mode there's no primary app: the last allowed app, if any.
+    func focusApp(_ li: LockIn) -> String? {
+        if let last = lastAllowedApp, li.allowsApp(last) {
+            if !li.blockMode { return last }
+            if NSWorkspace.shared.runningApplications.contains(where: { $0.bundleIdentifier == last }) { return last }
+        }
         return li.primaryApp
     }
 
@@ -930,7 +942,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
     // MARK: State
 
-    func cleanupAndExit(reopenLauncher: Bool = true) -> Never {
+    /// Ends the lock. `outcome` goes into the history; `token` (the code or phrase that ended it,
+    /// or "pass") is handed to the website blocker so it lifts its block too.
+    func cleanupAndExit(reopenLauncher: Bool = true, outcome: HistoryEntry.Outcome = .completed,
+                        token: String? = nil) -> Never {
+        if let s = session {
+            SessionRecorder.record(files: s.files, start: s.start, end: Date(), outcome: outcome)
+            Hooks.run("end", env: ["FOCUSLOCK_OUTCOME": outcome.rawValue,
+                                   "FOCUSLOCK_LABEL": SessionInfo.parse(s.files[sessionInfoFile.path]).label ?? ""])
+        }
+        if let token = token { NetBlock.sendUnlock(token) }
         fullScreenExitGeneration += 1
         fullScreenExitInProgress = false
         stopSiteTimer()
@@ -938,6 +959,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         try? FileManager.default.removeItem(at: stateFile)
         try? FileManager.default.removeItem(at: pomodoroFile)
         try? FileManager.default.removeItem(at: lockInFile)
+        try? FileManager.default.removeItem(at: sessionInfoFile)
+        try? FileManager.default.removeItem(at: netblockRequestFile)
         if !hiddenByLockIn.isEmpty || !fullScreenedByLockIn.isEmpty {
             restoreAppsAfterLockIn()
             usleep(300_000)   // let the unhide requests reach the apps before exiting
@@ -1229,6 +1252,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             captionRow.addArrangedSubview(textStatus)
             bottom.addArrangedSubview(captionRow)
             bottom.setCustomSpacing(12, after: fieldContainer)
+            if passButtonTitle != nil {
+                let pass = ConfirmButton(title: "Use emergency pass", confirmTitle: "Click again to end the lock",
+                                         size: 12, color: NSColor.white.withAlphaComponent(0.55)) { [weak self] in
+                    self?.useEmergencyPass()
+                }
+                bottom.addArrangedSubview(pass)
+            }
             updateTextStatus(lastTextStatus)
 
             if session?.passcodeHash == nil {
@@ -1416,9 +1446,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         // Deleting or editing the files can't end or soften the lock; they're put back
         session.enforce()
         if let code = session.takeUnlockRequest() {
-            if passcodeMatches(code) {
+            if code == "pass" {
+                useEmergencyPass()
+            } else if passcodeMatches(code) {
                 flLog("session: unlocked with the code from focuslock unlock")
-                cleanupAndExit()
+                cleanupAndExit(outcome: .code, token: code)
             }
             flLog("session: wrong code from focuslock unlock")
         }
@@ -1466,7 +1498,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             onSubmitCode: { [weak self] code in
                 guard let self = self else { return false }
                 if self.passcodeMatches(code) {
-                    self.cleanupAndExit()
+                    self.cleanupAndExit(outcome: .code, token: code)
                 }
                 return false
             },
@@ -1480,6 +1512,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             onOpenSpotify: { [weak self] in self?.openSpotify() }
         )
         sessionPanel = panel
+        panel.onUsePass = { [weak self] in self?.useEmergencyPass() }
+        panel.passAvailable = passButtonTitle != nil
         panel.setArtwork(currentArt)
         return panel
     }
@@ -1690,7 +1724,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             // switch desktops, so take the front briefly, then bring the focus app's full-screen
             // window forward the same way the visit pass reaches each window (SkyLight focus, then
             // the app's Window menu), which does switch desktops.
-            let target = focusApp(li)
+            guard let target = focusApp(li) else {
+                if NSApp.isActive { NSApp.deactivate() }
+                enforceLockIn(li)
+                return
+            }
             NSApp.activate(ignoringOtherApps: true)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
                 MainActor.assumeIsolated {
@@ -1997,10 +2035,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             fullScreenedByLockIn.removeAll()
             try? FileManager.default.removeItem(at: fullScreenAppsFile)
             // Going back into full screen switches Spaces; end up in the app they were focusing in
-            if let li = lockIn {
+            if let li = lockIn, let target = focusApp(li) {
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-                proc.arguments = ["-b", focusApp(li)]
+                proc.arguments = ["-b", target]
                 try? proc.run()
             }
         }
@@ -2063,6 +2101,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             return
         }
         let me = ProcessInfo.processInfo.processIdentifier
+        if li.blockMode {
+            enforceBlockList(li, running: running, me: me)
+            return
+        }
         let allowedApps = running.filter {
             li.allowsApp($0.bundleIdentifier) && !$0.isTerminated
         }
@@ -2100,10 +2142,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 lastOpenAttempt = Date()
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-                proc.arguments = ["-b", focusApp(li)]
+                proc.arguments = ["-b", focusApp(li) ?? li.apps[0]]
                 try? proc.run()
+                noteBlockedAttempt(front?.bundleIdentifier)
             }
         }
+    }
+
+    /// Block mode: every app stays usable except the blocked ones, which are hidden whenever they
+    /// show up. Nothing is opened in their place, and apps the user hid themselves stay hidden.
+    func enforceBlockList(_ li: LockIn, running: [NSRunningApplication], me: pid_t) {
+        let front = NSWorkspace.shared.frontmostApplication
+        if let id = front?.bundleIdentifier, li.allowsApp(id), front?.processIdentifier != me {
+            lastAllowedApp = id
+        }
+        let frontBlocked = front.map { $0.processIdentifier != me && !li.allowsApp($0.bundleIdentifier) } ?? false
+        hideDisallowedApps(li, running: running)
+        if let front = front, frontBlocked {
+            if front.activationPolicy != .regular, let id = front.bundleIdentifier, !id.hasPrefix("com.apple.") {
+                _ = front.hide()
+            }
+            noteBlockedAttempt(front.bundleIdentifier)
+            // Hand the front to the last allowed app, so the blocked one doesn't keep it
+            if let last = lastAllowedApp,
+               let app = running.first(where: { $0.bundleIdentifier == last && !$0.isTerminated }) {
+                app.activate()
+            }
+        }
+    }
+
+    /// Counts a blocked app or site showing up, once per thing per 10 seconds, for history.
+    func noteBlockedAttempt(_ what: String?) {
+        guard let what = what else { return }
+        let now = Date()
+        if let last = lastAttemptAt[what], now.timeIntervalSince(last) < 10 { return }
+        lastAttemptAt[what] = now
+        blockedAttempts += 1
+        UserDefaults.standard.set(blockedAttempts, forKey: "sessionAttempts")
     }
 
     // MARK: Website lock
@@ -2124,7 +2199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }
 
     func siteTick() {
-        guard inLockIn, let li = lockIn, !li.domains.isEmpty,
+        guard inLockIn, let li = lockIn, li.checksSites,
               let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
               li.restrictsSites(front),
               let browser = SupportedBrowser.find(front),
@@ -2136,8 +2211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     /// to an allowed tab (in the front window if possible, else another window brought to the front),
     /// or opens a single new tab on the allowed domain when there is no allowed tab anywhere.
     func checkSite(_ li: LockIn, _ browser: SupportedBrowser) {
-        guard !li.domains.isEmpty else { return }
-        let domains = li.domains
+        guard li.checksSites else { return }
         siteCheckInFlight = true
         let bid = browser.bundleID
         // Cheap check first (runs every 0.4 s while the browser is in front): only the front
@@ -2157,7 +2231,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         """
         ScriptRunner.site.run(quickScript) { [weak self] result in
             guard let self = self else { return }
-            guard self.inLockIn, self.lockIn?.domains == domains,
+            guard self.inLockIn, self.lockIn == li,
                   let result = result, result.hasPrefix("OK") else {
                 // The script failed or timed out: try again next tick rather than act on no data
                 self.siteCheckInFlight = false
@@ -2168,12 +2242,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 self.siteCheckInFlight = false
                 return
             }
-            self.checkAllTabs(li, browser)
+            self.checkAllTabs(li, browser, blockedURL: url)
         }
     }
 
-    /// Lists every tab, then switches to an allowed one or opens one (see checkSite).
-    private func checkAllTabs(_ li: LockIn, _ browser: SupportedBrowser) {
+    /// Lists every tab, then switches to an allowed one or opens one (see checkSite). Never changes
+    /// a tab's address, so unsaved work on a blocked page is still there after the lock. In block
+    /// mode the tab opened when there's nowhere else to go is FocusLock's "Stay focused" page.
+    private func checkAllTabs(_ li: LockIn, _ browser: SupportedBrowser, blockedURL: String? = nil) {
         let domains = li.domains
         let bid = browser.bundleID
         let isSafari = browser.tabProperty == "current tab"
@@ -2204,7 +2280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         """
         ScriptRunner.site.run(script) { [weak self] output in
             guard let self = self else { return }
-            guard self.inLockIn, self.lockIn?.domains == domains else {
+            guard self.inLockIn, self.lockIn == li else {
                 self.siteCheckInFlight = false
                 return
             }
@@ -2263,6 +2339,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                     """
                 }
                 flLog("site: switched to window \(target.window) tab \(target.tab)")
+                self.noteBlockedAttempt("site")
                 ScriptRunner.site.run(switchScript) { [weak self] _ in
                     self?.siteCheckInFlight = false
                 }
@@ -2275,15 +2352,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 return
             }
             self.lastNewTabAt = Date()
-            let domain = domains[0]
+            let newURL = li.blockMode
+                ? BlockedPage.url(site: blockedURL.flatMap { URL(string: $0)?.host } ?? "", until: self.endTime)
+                : "https://" + domains[0]
             let openScript: String
             if isSafari {
                 openScript = """
                 tell application id "\(bid)"
                   if (count of windows) is 0 then
-                    make new document with properties {URL:"https://\(domain)"}
+                    make new document with properties {URL:"\(newURL)"}
                   else
-                    tell window 1 to set current tab to (make new tab with properties {URL:"https://\(domain)"})
+                    tell window 1 to set current tab to (make new tab with properties {URL:"\(newURL)"})
                   end if
                 end tell
                 """
@@ -2292,14 +2371,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 tell application id "\(bid)"
                   if (count of windows) is 0 then
                     make new window
-                    set URL of active tab of window 1 to "https://\(domain)"
+                    set URL of active tab of window 1 to "\(newURL)"
                   else
-                    make new tab at end of tabs of window 1 with properties {URL:"https://\(domain)"}
+                    make new tab at end of tabs of window 1 with properties {URL:"\(newURL)"}
                   end if
                 end tell
                 """
             }
             flLog("site: opened new tab")
+            self.noteBlockedAttempt("site")
             ScriptRunner.site.run(openScript) { [weak self] _ in
                 self?.siteCheckInFlight = false
             }
@@ -2316,7 +2396,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         formatter.dateFormat = "h:mm a"
         // "Notes and Chrome · desmos.com" (or "" for a whole-screen lock)
         var place = allowedAppDisplayName()
-        if let domains = lockIn?.domains, !domains.isEmpty {
+        if let li = lockIn, li.blockMode {
+            place = BlockedPage.describe(li)
+        } else if let domains = lockIn?.domains, !domains.isEmpty {
             place += (place.isEmpty ? "" : " · ") + domains.joined(separator: ", ")
         }
         func withPlace(_ tail: String) -> String { place.isEmpty ? tail : "\(place) · \(tail)" }
@@ -2337,7 +2419,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         let progress = phaseLength > 0 ? (phaseLength - Double(remaining)) / phaseLength : 0
         if phase.isBreak {
             let next = min(phase.round + 1, session.rounds)
-            let detail = lockIn != nil && !place.isEmpty
+            let detail = lockIn != nil && !place.isEmpty && lockIn?.blockMode != true
                 ? "Back to \(place) for round \(next)"
                 : "Locks again for round \(next) of \(session.rounds)"
             makeSessionPanel().update(time: clock(remaining),
@@ -2778,7 +2860,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         let entered = String(field.stringValue.filter { $0.isASCII && $0.isNumber })
         guard session?.passcodeHash != nil else { return }
         if passcodeMatches(entered) {
-            cleanupAndExit()
+            cleanupAndExit(outcome: .code, token: entered)
         } else {
             field.stringValue = ""
             passCountLabel?.stringValue = "0 / 40"
@@ -2802,6 +2884,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             errorClearWork = work
             DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: work)
         }
+    }
+}
+
+// MARK: - Emergency passes
+
+extension AppDelegate {
+    /// The session's pass allowance, as it was when the lock started.
+    var sessionPasses: PassPolicy {
+        PassPolicy.parse(session?.files[passesFile.path] ?? "")
+    }
+
+    /// Text for the pass button, or nil when there's no pass to use.
+    var passButtonTitle: String? {
+        sessionPasses.remaining(at: Date()) > 0 ? "Use emergency pass" : nil
+    }
+
+    /// Ends the lock with a pass, if one is left this week.
+    func useEmergencyPass() {
+        guard let used = sessionPasses.using(at: Date()) else {
+            flLog("pass: none left")
+            return
+        }
+        flLog("pass: used, \(used.remaining(at: Date())) left")
+        // Recorded after the session's files stop being guarded (the lock is over by then)
+        session?.finish()
+        try? PassStore.save(used)
+        cleanupAndExit(outcome: .pass, token: "pass")
     }
 }
 
@@ -2859,6 +2968,13 @@ struct Main {
     static func main() {
         let app = NSApplication.shared
         let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--cli") {
+            FeatureCLI.run(Array(args[(i + 1)...]))
+        }
+        if args.contains("--scheduler") {
+            Scheduler.tick()
+            exit(0)
+        }
         if args.contains("--setup") {
             _ = NSApplication.shared
             runSetup()

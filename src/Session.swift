@@ -14,7 +14,10 @@ import Darwin
 final class SessionGuard {
     /// Files that define a session. A file missing from `files` must stay missing (adding a
     /// pomodoro or lockin file would soften a full lock; adding a text phrase would add a way out).
-    static let guardedFiles: [URL] = [stateFile, pomodoroFile, lockInFile, hashFile, textPhraseFile, agentPlist]
+    /// Profiles, schedules and the pass allowance are guarded too, so they can't be loosened
+    /// during the lock (to soften the next scheduled lock, or raise the passes on the spot).
+    static let guardedFiles: [URL] = [stateFile, pomodoroFile, lockInFile, hashFile, textPhraseFile, agentPlist,
+                                      sessionInfoFile, netblockRequestFile, profilesFile, schedulesFile, passesFile]
 
     /// Requests from `focuslock unlock`: the code typed, checked here against the session's hash
     static let unlockRequestFile = supportDir.appendingPathComponent("unlock-request")
@@ -78,11 +81,18 @@ final class SessionGuard {
             flLog("session: resumed saved session ending \(session.end)")
         } else {
             guard (epoch(disk[stateFile.path]) ?? 0) > now else {
+                // A lock that ran out while the Mac was off or the lock wasn't running: it counts
+                if let saved = saved, savedEnd > 0 {
+                    let start = Date(timeIntervalSince1970: TimeInterval(defaults.integer(forKey: Key.start)))
+                    SessionRecorder.record(files: saved, start: start,
+                                           end: Date(timeIntervalSince1970: TimeInterval(savedEnd)), outcome: .completed)
+                }
                 clearSaved()
                 return nil
             }
             let start = ((try? FileManager.default.attributesOfItem(atPath: stateFile.path))?[.modificationDate] as? Date) ?? Date()
             session = SessionGuard(files: disk, start: start)
+            defaults.removeObject(forKey: "sessionAttempts")   // a new session counts from zero
         }
         session.save()
         session.enforce()
@@ -130,6 +140,8 @@ final class SessionGuard {
         let url = Self.unlockRequestFile
         guard let s = try? String(contentsOf: url, encoding: .utf8) else { return nil }
         try? FileManager.default.removeItem(at: url)
+        // `focuslock pass` asks for an emergency pass instead of giving a code
+        if s.trimmingCharacters(in: .whitespacesAndNewlines) == "pass" { return "pass" }
         return String(s.filter { $0.isASCII && $0.isNumber })
     }
 

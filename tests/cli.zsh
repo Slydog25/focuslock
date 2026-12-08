@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Slydog25. SPDX-License-Identifier: GPL-3.0-only
 # Exercises the pure functions in src/focuslock.
 #   tests/cli.zsh check            Run the fixture tests in tests/fixtures
-#   tests/cli.zsh domain|phrase    Read escaped inputs on stdin, print one result per line
+#   tests/cli.zsh domain|phrase|site  Read escaped inputs on stdin, print one result per line
 #   tests/cli.zsh phase            Read "FOCUS BREAK START NOW" lines, print "PHASE ROUND END"
 # Escapes in inputs: \t \n \r \\ \uXXXX (decoded like zsh's echo).
 emulate -L zsh
@@ -15,6 +15,15 @@ set +e
 domain_of() {
   local out
   if out=$(normalise_domain "$1" 2>/dev/null); then
+    printf '%s\n' "$out"
+  else
+    printf -- '-\n'
+  fi
+}
+
+site_of() {
+  local out
+  if out=$(normalise_site "$1" 2>/dev/null); then
     printf '%s\n' "$out"
   else
     printf -- '-\n'
@@ -38,7 +47,11 @@ check_pairs() {  # KIND FILE
     [[ "$line" == \#* || -z "$line" ]] && continue
     raw="${(g::)${line%%$'\t'*}}"
     want="${(g::)${line#*$'\t'}}"
-    if [[ $kind == domain ]]; then got=$(domain_of "$raw"); else got=$(phrase_of "$raw"); fi
+    case $kind in
+      domain) got=$(domain_of "$raw") ;;
+      site) got=$(site_of "$raw") ;;
+      *) got=$(phrase_of "$raw") ;;
+    esac
     expect "$kind" "$raw" "$got" "$want"
   done < "$file"
 }
@@ -56,13 +69,18 @@ case "${1:-check}" in
   check)
     check_pairs domain "$HERE/fixtures/domains.tsv"
     check_pairs phrase "$HERE/fixtures/phrases.tsv"
+    check_pairs site "$HERE/fixtures/sites.tsv"
     check_phases
     print "zsh CLI: $(( total - fails ))/$total passed"
     (( fails == 0 ))
     ;;
-  domain|phrase)
+  domain|phrase|site)
     while IFS= read -r line || [[ -n "$line" ]]; do
-      if [[ $1 == domain ]]; then domain_of "${(g::)line}"; else phrase_of "${(g::)line}"; fi
+      case $1 in
+        domain) domain_of "${(g::)line}" ;;
+        site) site_of "${(g::)line}" ;;
+        *) phrase_of "${(g::)line}" ;;
+      esac
     done
     ;;
   phase)

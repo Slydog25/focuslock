@@ -58,16 +58,42 @@ struct SupportedBrowser {
     }
 }
 
-/// File "lockin", version 2: one entry per line, "app <bundle id>" or "site <domain>".
-/// The first app is the primary app. Written by the CLI; used by any lock (start, until or pomodoro).
-/// The legacy format (line 1 bundle id, optional line 2 domain) is still read.
-struct LockIn {
-    let apps: [String]      // bundle ids, first = primary
-    let domains: [String]   // normalised domains; empty = browsers unrestricted
-    var primaryApp: String { apps[0] }
+/// File "lockin", version 3: one entry per line.
+///   mode allow|block   allow (default): only the listed apps and sites; block: everything but them
+///   app <bundle id>    allow mode: the first app is the primary app
+///   site <rule>        "example.com" or "example.com/path" (see FocusLockCore.normaliseSite)
+///   keyword <word>     block mode: browser tabs whose address contains it are blocked
+///   network on         block mode: the sites are also blocked system-wide by the netblock helper
+/// Written by the CLI; used by any lock (start, until or pomodoro). Version 2 files (app/site lines
+/// only) and the legacy format (line 1 bundle id, optional line 2 domain) are still read.
+struct LockIn: Equatable {
+    var blockMode = false
+    let apps: [String]      // allow mode: bundle ids, first = primary; block mode: blocked apps
+    let domains: [String]   // site rules; allow mode: empty = browsers unrestricted
+    var keywords: [String] = []
+    var network = false
+
+    var primaryApp: String? { blockMode ? nil : apps.first }
+
+    static let maxApps = 50
+    static let maxSites = 100
+
+    /// Unsupported browsers (whose tabs can't be checked) are refused when sites are restricted,
+    /// unless every site rule is also blocked system-wide.
+    var refusesUnsupportedBrowsers: Bool {
+        if !blockMode { return !domains.isEmpty }
+        if !keywords.isEmpty { return true }
+        if domains.isEmpty { return false }
+        return !network || domains.contains { $0.contains("/") }
+    }
 
     func allowsApp(_ bundleID: String?) -> Bool {
         guard let bundleID = bundleID else { return false }
+        if blockMode {
+            if apps.contains(bundleID) { return false }
+            if refusesUnsupportedBrowsers && LockIn.isUnsupportedBrowser(bundleID) { return false }
+            return true
+        }
         return apps.contains(bundleID)
     }
 
@@ -83,9 +109,15 @@ struct LockIn {
         SupportedBrowser.find(bundleID) == nil && webBrowserIDs.contains(bundleID)
     }
 
+    /// True when this browser's tabs are checked against the site rules.
     func restrictsSites(_ bundleID: String) -> Bool {
-        !domains.isEmpty && apps.contains(bundleID) && SupportedBrowser.find(bundleID) != nil
+        guard SupportedBrowser.find(bundleID) != nil else { return false }
+        if blockMode { return !domains.isEmpty || !keywords.isEmpty }
+        return !domains.isEmpty && apps.contains(bundleID)
     }
+
+    /// Anything for the website check to do at all.
+    var checksSites: Bool { !domains.isEmpty || (blockMode && !keywords.isEmpty) }
 
     static func load() -> LockIn? {
         guard let str = try? String(contentsOf: lockInFile, encoding: .utf8) else { return nil }
@@ -100,18 +132,29 @@ struct LockIn {
         guard let first = lines.first else { return nil }
         var apps: [String] = []
         var domains: [String] = []
+        var keywords: [String] = []
+        var block = false
+        var network = false
         if first.contains(" ") {
-            // Version 2: "app <bundle id>" / "site <domain>" lines
             for line in lines {
                 let parts = line.split(whereSeparator: { $0.isWhitespace })
                 guard let kind = parts.first else { continue }
                 let value = parts.dropFirst().joined(separator: " ")
                 guard !value.isEmpty else { continue }
                 switch kind {
+                case "mode":
+                    block = value == "block"
                 case "app":
-                    if !apps.contains(value) { apps.append(value) }
+                    if !apps.contains(value) && apps.count < maxApps { apps.append(value) }
                 case "site":
-                    if let d = normaliseDomain(value), !domains.contains(d) { domains.append(d) }
+                    if let d = FocusLockCore.normaliseSite(value), !domains.contains(d), domains.count < maxSites {
+                        domains.append(d)
+                    }
+                case "keyword":
+                    let k = value.lowercased()
+                    if k.count >= 3, !keywords.contains(k), keywords.count < maxSites { keywords.append(k) }
+                case "network":
+                    network = value == "on"
                 default:
                     continue
                 }
@@ -122,6 +165,10 @@ struct LockIn {
             if lines.count > 1, let d = normaliseDomain(lines[1]), !domains.contains(d) {
                 domains.append(d)
             }
+        }
+        if block {
+            guard !apps.isEmpty || !domains.isEmpty || !keywords.isEmpty else { return nil }
+            return LockIn(blockMode: true, apps: apps, domains: domains, keywords: keywords, network: network)
         }
         // With websites set, a browser FocusLock can't read tabs from (e.g. Firefox) would be a way
         // around the website lock, so it isn't allowed even if it was listed
@@ -136,11 +183,63 @@ struct LockIn {
     /// "https://www.Docs.Google.com/document/x" -> "docs.google.com". See normaliseDomain in Core.swift.
     static func normaliseDomain(_ input: String) -> String? { FocusLockCore.normaliseDomain(input) }
 
-    /// True when the URL is on an allowed domain or one of its subdomains (or no domain is set).
+    /// Allow mode: true when the URL falls under an allowed rule (or no rule is set).
+    /// Block mode: true unless it falls under a blocked rule or contains a blocked keyword.
     func allows(urlString: String) -> Bool {
+        if blockMode {
+            if domains.contains(where: { FocusLockCore.siteRule($0, matches: urlString) }) { return false }
+            let lower = urlString.lowercased()
+            // Keywords are checked in the address, not in FocusLock's own blocked page
+            if !lower.hasPrefix("data:"), keywords.contains(where: { lower.contains($0) }) { return false }
+            return true
+        }
         guard !domains.isEmpty else { return true }
-        guard let host = URL(string: urlString)?.host?.lowercased() else { return false }
-        return domains.contains { host == $0 || host.hasSuffix("." + $0) }
+        return domains.contains { FocusLockCore.siteRule($0, matches: urlString) }
+    }
+}
+
+// MARK: - Two-step button
+
+/// A plain text button that asks for a second click within a few seconds before it acts, so an
+/// emergency pass can't be used by a stray click.
+final class ConfirmButton: NSButton {
+    private let normalTitle: String
+    private let confirmTitle: String
+    private let onConfirm: () -> Void
+    private var armedUntil = Date.distantPast
+
+    init(title: String, confirmTitle: String, size: CGFloat, color: NSColor, onConfirm: @escaping () -> Void) {
+        self.normalTitle = title
+        self.confirmTitle = confirmTitle
+        self.onConfirm = onConfirm
+        super.init(frame: .zero)
+        self.title = title
+        isBordered = false
+        font = NSFont.systemFont(ofSize: size)
+        contentTintColor = color
+        image = NSImage(systemSymbolName: "ticket", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: size - 1, weight: .regular))
+        imagePosition = .imageLeading
+        target = self
+        action = #selector(clicked)
+        setButtonType(.momentaryChange)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc private func clicked() {
+        if Date() < armedUntil {
+            armedUntil = .distantPast
+            title = normalTitle
+            onConfirm()
+            return
+        }
+        armedUntil = Date().addingTimeInterval(4)
+        title = confirmTitle
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.1) { [weak self] in
+            guard let self = self, Date() >= self.armedUntil else { return }
+            self.title = self.normalTitle
+        }
     }
 }
 
@@ -301,6 +400,15 @@ final class SessionPanel: NSPanel, NSTextFieldDelegate {
     private var lastUnlockTitle = "Unlock…"
 
     private let onSubmitCode: (String) -> Bool
+    /// Set by the lock: ends it with an emergency pass. The button shows only when one is left.
+    var onUsePass: (() -> Void)?
+    var passAvailable = false {
+        didSet { passButton.isHidden = !passAvailable }
+    }
+    private lazy var passButton = ConfirmButton(title: "Use emergency pass", confirmTitle: "Click again to end the lock",
+                                                size: 11, color: NSColor.white.withAlphaComponent(0.6)) { [weak self] in
+        self?.onUsePass?()
+    }
     private let onPrevious: () -> Void
     private let onPlayPause: () -> Void
     private let onNext: () -> Void
@@ -551,6 +659,9 @@ final class SessionPanel: NSPanel, NSTextFieldDelegate {
         errorLabel.textColor = .systemRed
         errorLabel.isHidden = true
         codeArea.addArrangedSubview(errorLabel)
+
+        passButton.isHidden = true
+        codeArea.addArrangedSubview(passButton)
 
         stack.addArrangedSubview(codeArea)
     }

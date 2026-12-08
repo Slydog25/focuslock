@@ -23,6 +23,11 @@ TEXTPHRASE="$SUPPORT/textphrase.sha256"
 MSGROWID="$SUPPORT/msgrowid"
 POMODORO="$SUPPORT/pomodoro"
 LOCKIN="$SUPPORT/lockin"
+SESSIONINFO="$SUPPORT/sessioninfo"
+NETBLOCK="$SUPPORT/netblock"
+NETBLOCK_UNLOCK="$SUPPORT/netblock-unlock"
+NETBLOCK_HELPER=/Library/PrivilegedHelperTools/com.focuslock.netblock
+PASSES="$SUPPORT/passes"
 PLIST="$HOME/Library/LaunchAgents/com.focuslock.agent.plist"
 # Find the app: the bundle this script ships inside (Contents/Resources/focuslock),
 # otherwise the usual install folders.
@@ -48,9 +53,24 @@ Usage:
   focuslock textphrase       Set a phrase that unlocks when texted
   focuslock textphrase off   Disable text-message unlock
   focuslock pomodoro [25/5x4]  Focus/break rounds (minutes; s suffix for seconds)
-  Add --app APP (repeatable) to stay in chosen apps, and --site DOMAIN
-  (repeatable, needs a browser in --app) to limit browsers to those websites
-  (works with start, until and pomodoro).
+  focuslock pass             End the lock with an emergency pass, if one is left
+
+  Options for start, until and pomodoro:
+    --app APP          Stay in chosen apps (repeatable)
+    --site SITE        Limit browsers to these websites (needs a browser in --app).
+                       A path such as youtube.com/feed works too.
+    --block            Block the --app apps and --site sites instead, and leave the rest open
+    --category NAME    With --block: block a preset list (social, video, news, shopping, games)
+    --keyword WORD     With --block: block pages whose address contains WORD
+    --network          With --block: also block the sites in every browser and app
+                       (needs the website blocker: focuslock netblock install)
+    --profile NAME     Use a saved profile
+
+  focuslock profile list|add|remove      Saved lock setups (focuslock profile add for options)
+  focuslock schedule list|add|remove|on|off  Weekly locks that start by themselves
+  focuslock history [--all|clear]        Focus time, streak and recent sessions
+  focuslock passes [0-3]                 Emergency passes a week (raising takes a week)
+  focuslock netblock status|install|uninstall  Website blocker for every browser
   focuslock setup            Run the Spotify permission setup
   focuslock help             Show this help
 EOF
@@ -191,19 +211,49 @@ seconds_until() {
   echo $(( best - now ))
 }
 
-# Parse --app/--site options into LI_APPS, LI_SITES and LI_REST.
+# Parse lock options into LI_APPS, LI_SITES, LI_KEYWORDS, LI_CATEGORY_APPS, LI_BLOCK, LI_NETWORK,
+# LI_KIND, LI_LABEL and LI_REST. --profile and --category are expanded through the app.
 parse_lockin_opts() {
   LI_APPS=()
   LI_SITES=()
+  LI_KEYWORDS=()
+  LI_CATEGORY_APPS=()
+  LI_BLOCK=0
+  LI_NETWORK=0
+  LI_KIND=""
+  LI_LABEL=""
   LI_REST=()
+  local line out
   while (( $# > 0 )); do
     case "$1" in
-      --app)
-        if (( $# < 2 )); then echo "Missing value for --app" >&2; exit 1; fi
-        LI_APPS+=("$2"); shift 2 ;;
-      --site)
-        if (( $# < 2 )); then echo "Missing value for --site" >&2; exit 1; fi
-        LI_SITES+=("$2"); shift 2 ;;
+      --block) LI_BLOCK=1; shift ;;
+      --network) LI_NETWORK=1; shift ;;
+      --app|--site|--keyword|--category|--profile|--kind|--label)
+        if (( $# < 2 )); then echo "Missing value for $1" >&2; exit 1; fi
+        case "$1" in
+          --app) LI_APPS+=("$2") ;;
+          --site) LI_SITES+=("$2") ;;
+          --keyword) LI_KEYWORDS+=("$2") ;;
+          --kind) LI_KIND="$2" ;;
+          --label) LI_LABEL="$2" ;;
+          --category)
+            out=$("$APP_BIN" --cli category "$2") || exit 1
+            for line in "${(@f)out}"; do
+              case "$line" in
+                "site "*) LI_SITES+=("${line#site }") ;;
+                "app "*) LI_CATEGORY_APPS+=("${line#app }") ;;
+              esac
+            done ;;
+          --profile)
+            out=$("$APP_BIN" --cli profile-args "$2") || exit 1
+            local -a pargs
+            pargs=("${(@f)out}")
+            [[ -n "$LI_LABEL" ]] || LI_LABEL="$2"
+            # The first line is "mode X"; the rest are options, parsed like these
+            set -- "${pargs[@]:1}" "${@:3}"
+            continue ;;
+        esac
+        shift 2 ;;
       --*)
         echo "Unknown option: $1" >&2; exit 1 ;;
       *)
@@ -229,16 +279,21 @@ is_unsupported_browser() {
   esac
 }
 
-# Validate lock-in options and resolve LI_BUNDLES / LI_DOMAINS. Run before writing files.
+# Validate lock-in options and resolve LI_BUNDLES / LI_DOMAINS / LI_WORDS. Run before writing files.
 check_lockin() {
   LI_BUNDLES=()
   LI_DOMAINS=()
-  if (( ${#LI_APPS} > 10 )); then
-    echo "Too many apps (max 10)" >&2
+  LI_WORDS=()
+  if (( ${#LI_APPS} + ${#LI_CATEGORY_APPS} > 50 )); then
+    echo "Too many apps (max 50)" >&2
     exit 1
   fi
-  if (( ${#LI_SITES} > 10 )); then
-    echo "Too many websites (max 10)" >&2
+  if (( ${#LI_SITES} > 100 )); then
+    echo "Too many websites (max 100)" >&2
+    exit 1
+  fi
+  if (( ! LI_BLOCK )) && (( ${#LI_KEYWORDS} > 0 || ${#LI_CATEGORY_APPS} > 0 || LI_NETWORK )); then
+    echo "--category, --keyword and --network need --block" >&2
     exit 1
   fi
   local app bundle
@@ -248,13 +303,41 @@ check_lockin() {
       LI_BUNDLES+=("$bundle")
     fi
   done
+  for bundle in "${LI_CATEGORY_APPS[@]}"; do
+    if (( ${LI_BUNDLES[(Ie)$bundle]} == 0 )); then
+      LI_BUNDLES+=("$bundle")
+    fi
+  done
   local site domain
   for site in "${LI_SITES[@]}"; do
-    domain=$(normalise_domain "$site")
+    domain=$(normalise_site "$site")
     if (( ${LI_DOMAINS[(Ie)$domain]} == 0 )); then
       LI_DOMAINS+=("$domain")
     fi
   done
+  local word
+  for word in "${LI_KEYWORDS[@]}"; do
+    word="${(L)word}"
+    word="${word#"${word%%[![:space:]]*}"}"
+    word="${word%"${word##*[![:space:]]}"}"
+    if (( ${#word} < 3 )); then
+      echo "Keywords need at least 3 characters" >&2
+      exit 1
+    fi
+    if (( ${LI_WORDS[(Ie)$word]} == 0 )); then
+      LI_WORDS+=("$word")
+    fi
+  done
+  if (( LI_BLOCK )); then
+    if (( ${#LI_BUNDLES} + ${#LI_DOMAINS} + ${#LI_WORDS} == 0 )); then
+      echo "Nothing to block: add --app, --site, --category or --keyword" >&2
+      exit 1
+    fi
+    if (( LI_NETWORK )) && [[ ! -x "$NETBLOCK_HELPER" ]]; then
+      echo "Note: the website blocker isn't installed, so sites are only blocked in Safari, Chrome, Arc, Brave, Edge and Vivaldi (install: focuslock netblock install)" >&2
+    fi
+    return 0
+  fi
   if (( ${#LI_DOMAINS} > 0 )); then
     if (( ${#LI_BUNDLES} == 0 )); then
       echo "--site needs --app with a browser" >&2
@@ -277,19 +360,64 @@ check_lockin() {
   fi
 }
 
-# Write (or remove) the lockin file from the resolved LI_BUNDLES / LI_DOMAINS.
+# Write (or remove) the lockin file from the resolved LI_BUNDLES / LI_DOMAINS / LI_WORDS.
 write_lockin() {
-  if (( ${#LI_BUNDLES} > 0 )); then
-    local b d
-    for b in "${LI_BUNDLES[@]}"; do
-      printf 'app %s\n' "$b"
-    done > "$LOCKIN"
-    for d in "${LI_DOMAINS[@]}"; do
-      printf 'site %s\n' "$d"
-    done >> "$LOCKIN"
+  if (( LI_BLOCK || ${#LI_BUNDLES} > 0 )); then
+    local b d w
+    {
+      (( LI_BLOCK )) && printf 'mode block\n'
+      for b in "${LI_BUNDLES[@]}"; do printf 'app %s\n' "$b"; done
+      for d in "${LI_DOMAINS[@]}"; do printf 'site %s\n' "$d"; done
+      for w in "${LI_WORDS[@]}"; do printf 'keyword %s\n' "$w"; done
+      (( LI_BLOCK && LI_NETWORK )) && printf 'network on\n'
+    } > "$LOCKIN"
   else
     rm -f "$LOCKIN"
   fi
+}
+
+# What the lock records in its history: how it started and what it covers.
+write_sessioninfo() {  # DEFAULT_KIND
+  local mode=screen
+  (( ${#LI_BUNDLES} > 0 )) && mode=allow
+  (( LI_BLOCK )) && mode=block
+  {
+    printf 'kind %s\n' "${LI_KIND:-$1}"
+    printf 'mode %s\n' "$mode"
+    [[ -n "$LI_LABEL" ]] && printf 'label %s\n' "${LI_LABEL//$'\n'/ }"
+  } > "$SESSIONINFO"
+}
+
+# Ask the website blocker (if installed) to block the sites in every browser. It keeps its own
+# copy, so this file can't end the block once it's taken. Usage: write_netblock START END [POMODORO]
+write_netblock() {
+  rm -f "$NETBLOCK" "$NETBLOCK_UNLOCK"
+  (( LI_BLOCK && LI_NETWORK )) || return 0
+  local -a hosts
+  hosts=()
+  local d
+  for d in "${LI_DOMAINS[@]}"; do
+    [[ "$d" == */* ]] || hosts+=("$d")
+  done
+  (( ${#hosts} > 0 )) || return 0
+  local passes
+  passes=$("$APP_BIN" --cli pass-allowance 2>/dev/null) || passes=0
+  {
+    printf 'session %s\n' "$1"
+    printf 'end %s\n' "$2"
+    [[ -n "${3:-}" ]] && printf 'pomodoro %s\n' "$3"
+    printf 'codehash %s\n' "$(tr -d '[:space:]' < "$HASH")"
+    [[ -f "$TEXTPHRASE" ]] && printf 'texthash %s\n' "$(tr -d '[:space:]' < "$TEXTPHRASE")"
+    printf 'passes %s\n' "$passes"
+    for d in "${hosts[@]}"; do printf 'host %s\n' "$d"; done
+  } > "$NETBLOCK"
+}
+
+# Run the user's start hook, if there is one (hooks/start in the support folder).
+run_start_hook() {  # END
+  local hook="$SUPPORT/hooks/start"
+  [[ -x "$hook" && -f "$hook" ]] || return 0
+  FOCUSLOCK_END="$1" FOCUSLOCK_KIND="${LI_KIND:-}" FOCUSLOCK_LABEL="$LI_LABEL" "$hook" </dev/null >/dev/null 2>&1 &!
 }
 
 # Display name of an app from its bundle id (falls back to the id)
@@ -344,11 +472,20 @@ describe_lockin() {
 read_lockin_file() {
   LI_BUNDLES=()
   LI_DOMAINS=()
+  LI_WORDS=()
+  LI_BLOCK=0
+  LI_NETWORK=0
   [[ -f "$LOCKIN" ]] || return 0
   local line first=1
   while IFS= read -r line || [[ -n "$line" ]]; do
     [[ -z "$line" ]] && continue
-    if [[ "$line" == "app "* ]]; then
+    if [[ "$line" == "mode block" ]]; then
+      LI_BLOCK=1
+    elif [[ "$line" == "network on" ]]; then
+      LI_NETWORK=1
+    elif [[ "$line" == "keyword "* ]]; then
+      LI_WORDS+=("${line#keyword }")
+    elif [[ "$line" == "app "* ]]; then
       LI_BUNDLES+=("${line#app }")
     elif [[ "$line" == "site "* ]]; then
       LI_DOMAINS+=("${line#site }")
@@ -365,9 +502,29 @@ read_lockin_file() {
 
 # Print the "Focus is locked to ..." line when apps were given.
 print_lockin() {
-  if (( ${#LI_BUNDLES} > 0 )); then
+  if (( LI_BLOCK )); then
+    printf 'Blocking %s\n' "$(describe_blocklist)"
+  elif (( ${#LI_BUNDLES} > 0 )); then
     printf 'Focus is locked to %s\n' "$(describe_lockin)"
   fi
+}
+
+# "Discord, 24 websites and 1 keyword" from LI_BUNDLES / LI_DOMAINS / LI_WORDS.
+describe_blocklist() {
+  local -a parts
+  parts=()
+  local b
+  if (( ${#LI_BUNDLES} > 3 )); then
+    parts+=("${#LI_BUNDLES} apps")
+  else
+    for b in "${LI_BUNDLES[@]}"; do parts+=("$(app_name_for "$b")"); done
+  fi
+  if (( ${#LI_DOMAINS} == 1 )); then parts+=("${LI_DOMAINS[1]}")
+  elif (( ${#LI_DOMAINS} > 1 )); then parts+=("${#LI_DOMAINS} websites"); fi
+  if (( ${#LI_WORDS} == 1 )); then parts+=("1 keyword")
+  elif (( ${#LI_WORDS} > 1 )); then parts+=("${#LI_WORDS} keywords"); fi
+  join_names "${parts[@]}"
+  if (( LI_NETWORK )) && [[ -x "$NETBLOCK_HELPER" ]]; then printf ' (in every browser)'; fi
 }
 
 cmd_start() {
@@ -403,15 +560,21 @@ cmd_start() {
   fi
   check_lockin
   mkdir -p "$SUPPORT"
-  local end
-  end=$(( $(date +%s) + secs ))
+  local start end
+  start=$(date +%s)
+  end=$(( start + secs ))
   printf '%s\n' "$end" > "$STATE"
   rm -f "$MSGROWID"
   rm -f "$POMODORO"
   write_lockin
+  local kind=timer
+  [[ "$mode" == time ]] && kind=until
+  write_sessioninfo $kind
+  write_netblock "$start" "$end"
   load_agent
   printf 'Locked until %s\n' "$(date -r "$end" '+%-I:%M %p')"
   print_lockin
+  run_start_hook "$end"
 }
 
 # Resolve an app name or path to a bundle id. Prints the bundle id, or exits 1.
@@ -466,6 +629,49 @@ normalise_domain() {
     exit 1
   fi
   printf '%s' "$s"
+}
+
+# Normalise a website rule identically to FocusLockCore.normaliseSite in src/Plans.swift:
+# "example.com" or "example.com/path". Prints the rule, or exits 1.
+normalise_site() {
+  local s="${(L)1}"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  s="${s#*://}"
+  s="${s%%[?#]*}"
+  local host="$s" path=""
+  if [[ "$s" == */* ]]; then
+    host="${s%%/*}"
+    path="/${s#*/}"
+  fi
+  host="${host%%:*}"
+  if [[ "$host" == www.* ]]; then
+    host="${host#www.}"
+  fi
+  while [[ "$host" == *. ]]; do
+    host="${host%.}"
+  done
+  local re='^[a-z0-9-]+(\.[a-z0-9-]+)+$'
+  if [[ ! "$host" =~ $re ]]; then
+    echo "Invalid website: $1" >&2
+    exit 1
+  fi
+  while [[ "$path" == */ ]]; do
+    path="${path%/}"
+  done
+  while [[ "$path" == *//* ]]; do
+    path="${path//\/\///}"
+  done
+  if [[ -z "$path" ]]; then
+    printf '%s' "$host"
+    return
+  fi
+  local pre='^(/[a-z0-9._~%+=&@:!,;-]+)+$'
+  if [[ ! "$path" =~ $pre ]]; then
+    echo "Invalid website: $1" >&2
+    exit 1
+  fi
+  printf '%s%s' "$host" "$path"
 }
 
 # Print "focus|break ROUND PHASE_END" (ROUND 1-based) for a session at NOW.
@@ -551,6 +757,8 @@ cmd_pomodoro() {
   end=$(( start + total ))
   printf '%s %s %s %s\n' "$focus" "$break" "$rounds" "$start" > "$POMODORO"
   write_lockin
+  write_sessioninfo pomodoro
+  write_netblock "$start" "$end" "$focus $break $rounds $start"
   printf '%s\n' "$end" > "$STATE"
   rm -f "$MSGROWID"
   load_agent
@@ -558,6 +766,7 @@ cmd_pomodoro() {
     "$rounds" "$(format_span "$focus")" "$(format_span "$break")" \
     "$(date -r "$end" '+%-I:%M %p')"
   print_lockin
+  run_start_hook "$end"
 }
 
 # The running lock keeps its own copy of the session (so editing these files can't end it) and
@@ -627,6 +836,10 @@ cmd_unlock() {
       echo "Wrong code" >&2
       exit 1
     fi
+    # Lift a system-wide block too
+    if [[ -f "$NETBLOCK" || -x "$NETBLOCK_HELPER" ]]; then
+      ( umask 077; printf '%s\n' "$code" > "$NETBLOCK_UNLOCK" )
+    fi
   fi
   # Forget the session first, so the lock doesn't come back once it's stopped
   defaults delete "$DEFAULTS_DOMAIN" sessionEnd >/dev/null 2>&1 || true
@@ -637,6 +850,8 @@ cmd_unlock() {
   rm -f "$MSGROWID"
   rm -f "$POMODORO"
   rm -f "$LOCKIN"
+  rm -f "$SESSIONINFO"
+  rm -f "$NETBLOCK"
   launchctl bootout "gui/$UID/$LABEL" 2>/dev/null || true
   rm -f "$PLIST"
   pkill -x FocusLock 2>/dev/null || true
@@ -669,9 +884,7 @@ cmd_status() {
           "$(date -r "$end" '+%-I:%M %p')"
         if [[ -f "$LOCKIN" ]]; then
           read_lockin_file
-          if (( ${#LI_BUNDLES} > 0 )); then
-            printf 'Focus locked to %s\n' "$(describe_lockin)"
-          fi
+          print_lockin
         fi
         return
       fi
@@ -679,9 +892,7 @@ cmd_status() {
     printf 'Locked, %02d:%02d:%02d left\n' $(( left / 3600 )) $(( (left % 3600) / 60 )) $(( left % 60 ))
     if [[ -f "$LOCKIN" ]]; then
       read_lockin_file
-      if (( ${#LI_BUNDLES} > 0 )); then
-        printf 'Focus locked to %s\n' "$(describe_lockin)"
-      fi
+      print_lockin
     fi
   else
     echo "Not locked"
@@ -739,6 +950,31 @@ cmd_textphrase() {
   echo "Text unlock phrase set. Text it from any phone to end a lock."
 }
 
+# Ask the running lock to end with an emergency pass.
+cmd_pass() {
+  if ! is_locked && (( $(session_end) <= $(date +%s) )); then
+    echo "Not locked"
+    return 0
+  fi
+  mkdir -p "$SUPPORT"
+  ( umask 077; printf 'pass\n' > "$UNLOCK_REQUEST" )
+  local i
+  for (( i = 0; i < 50; i++ )); do
+    sleep 0.1
+    if [[ ! -e "$UNLOCK_REQUEST" ]]; then
+      for (( i = 0; i < 50; i++ )); do
+        [[ -f "$STATE" ]] || { echo "Unlocked with an emergency pass"; return 0; }
+        sleep 0.1
+      done
+      echo "No emergency pass left this week" >&2
+      exit 1
+    fi
+  done
+  rm -f "$UNLOCK_REQUEST"
+  echo "The lock isn't answering" >&2
+  exit 1
+}
+
 cmd_setup() {
   "$APP_BIN" --setup
 }
@@ -759,6 +995,11 @@ main() {
     textphrase) cmd_textphrase "$@" ;;
     pomodoro) cmd_pomodoro "$@" ;;
     setup) cmd_setup ;;
+    pass) cmd_pass ;;
+    profile|profiles|schedule|schedules|history|passes|netblock|categories)
+      [[ "$cmd" == profiles ]] && cmd=profile
+      [[ "$cmd" == schedules ]] && cmd=schedule
+      exec "$APP_BIN" --cli "$cmd" "$@" ;;
     help|-h|--help) usage ;;
     *)
       if [[ "$cmd" =~ ^[0-9] ]]; then
