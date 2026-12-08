@@ -19,6 +19,9 @@ rc=0
 print "== zsh CLI fixtures"
 tests/cli.zsh check || rc=1
 
+print "== Website blocker"
+tests/netblock.zsh || rc=1
+
 if (( swift )); then
   print "== Swift core fixtures"
   swiftc -swift-version 5 src/Core.swift src/Plans.swift tests/swift/main.swift -o $OUT/core-tests

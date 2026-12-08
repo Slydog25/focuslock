@@ -31,6 +31,7 @@ func unescape(_ s: String) -> String {
 }
 
 func domainResult(_ input: String) -> String { FocusLockCore.normaliseDomain(input) ?? "-" }
+func siteResult(_ input: String) -> String { FocusLockCore.normaliseSite(input) ?? "-" }
 
 func phaseResult(_ fields: [String]) -> String? {
     let n = fields.compactMap { Double($0) }
@@ -111,6 +112,8 @@ func checkSwiftOnly() {
     for bad in [Data(), Data("streamtyped".utf8), blob("hello").prefix(40)] {
         expect("attributedBody", "bad \(bad.count) bytes", FocusLockCore.attributedBodyText(Data(bad)) ?? "nil", "nil")
     }
+    checkPlans()
+
     #if os(macOS)
     // Blobs as the system archives them (Messages uses the same format)
     for text in ["open sesame 12345", long] {
@@ -120,12 +123,125 @@ func checkSwiftOnly() {
     #endif
 }
 
+func checkPlans() {
+    // Site rules: subdomains and paths
+    let rules: [(String, String, Bool)] = [
+        ("youtube.com", "https://www.youtube.com/watch?v=1", true),
+        ("youtube.com", "https://m.youtube.com/", true),
+        ("youtube.com", "https://notyoutube.com/", false),
+        ("youtube.com/shorts", "https://www.youtube.com/shorts/abc", true),
+        ("youtube.com/shorts", "https://www.youtube.com/Shorts", true),
+        ("youtube.com/shorts", "https://www.youtube.com/shortsx", false),
+        ("youtube.com/shorts", "https://www.youtube.com/watch", false),
+        ("reddit.com/r/all", "https://old.reddit.com//r/all/top", true),
+        ("example.com", "file:///Users/x/blocked.html?site=example.com", false),
+        ("example.com", "not a url", false),
+    ]
+    for (rule, url, want) in rules {
+        expect("siteRule", "\(rule) ~ \(url)", "\(FocusLockCore.siteRule(rule, matches: url))", "\(want)")
+    }
+    expect("hosts", "x.com", FocusLockCore.hostsEntries(forRule: "x.com").joined(separator: ","),
+           "x.com,www.x.com,m.x.com,mobile.x.com,web.x.com,app.x.com")
+    expect("hosts", "path", FocusLockCore.hostsEntries(forRule: "x.com/a").joined(separator: ","), "")
+
+    // Schedules, in a fixed time zone so the test doesn't depend on the machine's
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+    func at(_ s: String) -> Date {
+        let f = DateFormatter(); f.calendar = cal; f.timeZone = cal.timeZone
+        f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f.date(from: s)!
+    }
+    func show(_ w: (start: Date, end: Date)?) -> String {
+        guard let w = w else { return "none" }
+        let f = DateFormatter(); f.calendar = cal; f.timeZone = cal.timeZone
+        f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "EEE HH:mm"
+        return "\(f.string(from: w.start))-\(f.string(from: w.end))"
+    }
+    // Dec 7 2026 is a Monday
+    let weekday = FocusSchedule(id: "a", name: "Work", days: [2, 3, 4, 5, 6], start: 540, end: 720, profile: nil)
+    expect("schedule", "Mon 10:00", show(weekday.window(containing: at("2026-12-07 10:00"), calendar: cal)), "Mon 09:00-Mon 12:00")
+    expect("schedule", "Mon 12:00", show(weekday.window(containing: at("2026-12-07 12:00"), calendar: cal)), "none")
+    expect("schedule", "Sun 10:00", show(weekday.window(containing: at("2026-12-06 10:00"), calendar: cal)), "none")
+    expect("schedule", "next after Fri 13:00", show(weekday.nextWindow(after: at("2026-12-11 13:00"), calendar: cal)), "Mon 09:00-Mon 12:00")
+    let night = FocusSchedule(id: "b", name: "Night", days: [1], start: 1320, end: 360, profile: nil)
+    expect("schedule", "overnight Mon 01:00", show(night.window(containing: at("2026-12-07 01:00"), calendar: cal)), "Sun 22:00-Mon 06:00")
+    expect("schedule", "overnight Sun 21:59", show(night.window(containing: at("2026-12-06 21:59"), calendar: cal)), "none")
+    expect("schedule-length", "night", "\(night.length)", "480")
+    var off = weekday; off.enabled = false
+    expect("schedule", "disabled", show(off.window(containing: at("2026-12-07 10:00"), calendar: cal)), "none")
+    let long = FocusSchedule(id: "c", name: "Long", days: [2], start: 0, end: 780, profile: nil)
+    expect("schedule-problem", "13h", long.problem ?? "ok", "A scheduled lock can be at most 12 hours")
+    // DST: Mar 8 2026 is a Sunday; 1:30-3:30 crosses the skipped hour
+    let dst = FocusSchedule(id: "d", name: "DST", days: [1], start: 90, end: 210, profile: nil)
+    let dw = dst.window(containing: at("2026-03-08 03:00"), calendar: cal)
+    expect("schedule-dst", "length", dw.map { "\(Int($0.end.timeIntervalSince($0.start)))" } ?? "none", "3600")
+    for (t, want) in [("9am", "540"), ("9:30pm", "1290"), ("12am", "0"), ("12pm", "720"), ("21:15", "1275"),
+                      ("13pm", "nil"), ("9:60", "nil"), ("24:00", "nil"), ("x", "nil")] {
+        expect("parseTime", t, FocusSchedule.parseTime(t).map { "\($0)" } ?? "nil", want)
+    }
+    for (t, want) in [("mon-fri", "2,3,4,5,6"), ("weekends", "1,7"), ("fri-mon", "1,2,6,7"), ("Mon,Wed", "2,4"),
+                      ("daily", "1,2,3,4,5,6,7"), ("funday", "nil"), ("", "nil")] {
+        expect("parseDays", t, FocusSchedule.parseDays(t).map { $0.map(String.init).joined(separator: ",") } ?? "nil", want)
+    }
+    expect("describeDays", "weekdays", FocusSchedule.describeDays([2, 3, 4, 5, 6]), "Weekdays")
+    expect("describeDays", "mon wed sun", FocusSchedule.describeDays([1, 2, 4]), "Mon, Wed, Sun")
+
+    // Emergency passes: lowering is immediate, raising waits a week, uses expire after a week
+    let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+    var pol = PassPolicy().setting(2, at: t0)
+    expect("passes", "raise waits", "\(pol.remaining(at: t0))", "0")
+    expect("passes", "raise due", "\(pol.remaining(at: t0.addingTimeInterval(PassPolicy.raiseDelay)))", "2")
+    let t1 = t0.addingTimeInterval(PassPolicy.raiseDelay + 10)
+    pol = pol.effective(at: t1)
+    pol = pol.using(at: t1)!
+    pol = pol.using(at: t1.addingTimeInterval(60))!
+    expect("passes", "used up", pol.using(at: t1.addingTimeInterval(120)) == nil ? "nil" : "used", "nil")
+    expect("passes", "comes back", "\(pol.remaining(at: t1.addingTimeInterval(PassPolicy.window + 1)))", "1")
+    expect("passes", "round trip", PassPolicy.parse(pol.serialized()) == pol ? "same" : "different", "same")
+    expect("passes", "lower now", "\(pol.setting(1, at: t1).effective(at: t1).perWeek)", "1")
+    expect("passes", "cap", "\(PassPolicy.parse("perweek 9").perWeek)", "3")
+
+    // Focus time leaves out Pomodoro breaks; history summary and streak
+    let pom = Pomodoro(focus: 1500, brk: 300, rounds: 4, start: Date(timeIntervalSince1970: 0))
+    expect("focusSeconds", "full", "\(Int(FocusLockCore.focusSeconds(start: 0, end: 6900, pomodoro: pom)))", "6000")
+    expect("focusSeconds", "mid break", "\(Int(FocusLockCore.focusSeconds(start: 0, end: 1600, pomodoro: pom)))", "1500")
+    expect("focusSeconds", "plain", "\(Int(FocusLockCore.focusSeconds(start: 100, end: 400, pomodoro: nil)))", "300")
+    func entry(_ day: String, _ mins: Double, _ outcome: HistoryEntry.Outcome = .completed) -> HistoryEntry {
+        let s = at(day).timeIntervalSince1970
+        return HistoryEntry(start: s, plannedEnd: s + mins * 60, end: s + mins * 60, outcome: outcome,
+                            kind: "timer", mode: "screen", label: nil, focusSeconds: mins * 60)
+    }
+    let hist = [entry("2026-12-05 10:00", 30), entry("2026-12-06 10:00", 60, .code), entry("2026-12-07 09:00", 45),
+                entry("2026-12-01 10:00", 20)]
+    let sum = FocusLockCore.summarize(hist, now: at("2026-12-07 20:00"), calendar: cal)
+    expect("summary", "today", "\(Int(sum.todaySeconds))", "2700")
+    expect("summary", "week", "\(Int(sum.weekSeconds))", "\(155 * 60)")
+    expect("summary", "streak", "\(sum.streakDays)", "3")
+    expect("summary", "completed", "\(sum.completed)/\(sum.sessions)", "3/4")
+    let sum2 = FocusLockCore.summarize(hist, now: at("2026-12-08 08:00"), calendar: cal)
+    expect("summary", "streak from yesterday", "\(sum2.streakDays)", "3")
+    let sum3 = FocusLockCore.summarize(hist, now: at("2026-12-09 08:00"), calendar: cal)
+    expect("summary", "streak broken", "\(sum3.streakDays)", "0")
+
+    // Profiles: what each mode passes to the CLI
+    var prof = FocusProfile(id: "p", name: "Study", mode: .block)
+    expect("profile", "empty block", prof.problem ?? "ok", "Choose at least one app, website or category to block")
+    prof.categories = ["social"]; prof.keywords = ["shorts"]; prof.network = true
+    expect("profile", "args", prof.cliArguments.joined(separator: " "),
+           "--block --category social --keyword shorts --network")
+    expect("profile", "allSites", "\(prof.allSites.count)", "\(BlockCategory.find("social")!.sites.count)")
+    let json = try! JSONEncoder().encode(prof)
+    expect("profile", "codable", (try? JSONDecoder().decode(FocusProfile.self, from: json)) == prof ? "same" : "different", "same")
+}
+
 let args = CommandLine.arguments
 switch args.count > 1 ? args[1] : "" {
 case "check":
     let dir = args.count > 2 ? args[2] : "tests/fixtures"
     checkPairs("domain", dir + "/domains.tsv", domainResult)
     checkPairs("phrase", dir + "/phrases.tsv", FocusLockCore.normalisePhrase)
+    checkPairs("site", dir + "/sites.tsv", siteResult)
     for line in fixtureLines(dir + "/pomodoro.tsv") {
         let f = line.split(separator: " ").map(String.init)
         expect("phase", f.prefix(4).joined(separator: " "), phaseResult(Array(f.prefix(4))) ?? "bad line",
@@ -134,11 +250,12 @@ case "check":
     checkSwiftOnly()
     print("Swift core: \(total - failures)/\(total) passed")
     exit(failures == 0 ? 0 : 1)
-case "domain", "phrase", "phase":
+case "domain", "phrase", "phase", "site":
     let mode = args[1]
     while let line = readLine(strippingNewline: true) {
         switch mode {
         case "domain": print(domainResult(unescape(line)))
+        case "site": print(siteResult(unescape(line)))
         case "phrase": print(FocusLockCore.normalisePhrase(unescape(line)))
         default: print(phaseResult(line.split(separator: " ").map(String.init)) ?? "bad line")
         }

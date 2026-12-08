@@ -2245,16 +2245,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 self.siteCheckInFlight = false
                 return
             }
-            if li.blockMode {
-                self.redirectBlockedTab(li, browser, url: url ?? "")
-                return
-            }
-            self.checkAllTabs(li, browser)
+            self.checkAllTabs(li, browser, blockedURL: url)
         }
     }
 
-    /// Lists every tab, then switches to an allowed one or opens one (see checkSite).
-    private func checkAllTabs(_ li: LockIn, _ browser: SupportedBrowser) {
+    /// Lists every tab, then switches to an allowed one or opens one (see checkSite). Never changes
+    /// a tab's address, so unsaved work on a blocked page is still there after the lock. In block
+    /// mode the tab opened when there's nowhere else to go is FocusLock's "Stay focused" page.
+    private func checkAllTabs(_ li: LockIn, _ browser: SupportedBrowser, blockedURL: String? = nil) {
         let domains = li.domains
         let bid = browser.bundleID
         let isSafari = browser.tabProperty == "current tab"
@@ -2357,15 +2355,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 return
             }
             self.lastNewTabAt = Date()
-            let domain = domains[0]
+            let newURL = li.blockMode
+                ? BlockedPage.url(site: blockedURL.flatMap { URL(string: $0)?.host } ?? "", until: self.endTime)
+                : "https://" + domains[0]
             let openScript: String
             if isSafari {
                 openScript = """
                 tell application id "\(bid)"
                   if (count of windows) is 0 then
-                    make new document with properties {URL:"https://\(domain)"}
+                    make new document with properties {URL:"\(newURL)"}
                   else
-                    tell window 1 to set current tab to (make new tab with properties {URL:"https://\(domain)"})
+                    tell window 1 to set current tab to (make new tab with properties {URL:"\(newURL)"})
                   end if
                 end tell
                 """
@@ -2374,9 +2374,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 tell application id "\(bid)"
                   if (count of windows) is 0 then
                     make new window
-                    set URL of active tab of window 1 to "https://\(domain)"
+                    set URL of active tab of window 1 to "\(newURL)"
                   else
-                    make new tab at end of tabs of window 1 with properties {URL:"https://\(domain)"}
+                    make new tab at end of tabs of window 1 with properties {URL:"\(newURL)"}
                   end if
                 end tell
                 """
@@ -2386,23 +2386,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             ScriptRunner.site.run(openScript) { [weak self] _ in
                 self?.siteCheckInFlight = false
             }
-        }
-    }
-
-    /// Block mode: sends the front window's visible tab, which is on a blocked site, to FocusLock's
-    /// blocked page. Only that tab changes; others are checked when they come to the front.
-    private func redirectBlockedTab(_ li: LockIn, _ browser: SupportedBrowser, url: String) {
-        let host = URL(string: url)?.host ?? ""
-        let page = BlockedPage.url(site: host, until: endTime)
-        let script = """
-        tell application id "\(browser.bundleID)"
-          if (count of windows) > 0 then set URL of \(browser.tabProperty) of window 1 to "\(page)"
-        end tell
-        """
-        flLog("site: blocked \(host)")
-        noteBlockedAttempt("site:" + host)
-        ScriptRunner.site.run(script) { [weak self] _ in
-            self?.siteCheckInFlight = false
         }
     }
 

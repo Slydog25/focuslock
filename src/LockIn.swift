@@ -190,7 +190,7 @@ struct LockIn: Equatable {
             if domains.contains(where: { FocusLockCore.siteRule($0, matches: urlString) }) { return false }
             let lower = urlString.lowercased()
             // Keywords are checked in the address, not in FocusLock's own blocked page
-            if !lower.hasPrefix("file:"), keywords.contains(where: { lower.contains($0) }) { return false }
+            if !lower.hasPrefix("data:"), keywords.contains(where: { lower.contains($0) }) { return false }
             return true
         }
         guard !domains.isEmpty else { return true }

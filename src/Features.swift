@@ -13,7 +13,6 @@ let sessionInfoFile = supportDir.appendingPathComponent("sessioninfo")
 let netblockRequestFile = supportDir.appendingPathComponent("netblock")
 let netblockUnlockFile = supportDir.appendingPathComponent("netblock-unlock")
 let hooksDir = supportDir.appendingPathComponent("hooks", isDirectory: true)
-let blockedPageFile = supportDir.appendingPathComponent("blocked.html")
 let schedulerPlist = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/LaunchAgents/com.focuslock.scheduler.plist")
 
@@ -240,44 +239,42 @@ enum Hooks {
 // MARK: - Blocked page
 
 enum BlockedPage {
-    static let html = """
-    <!DOCTYPE html>
-    <html><head><meta charset="utf-8"><title>Blocked by FocusLock</title>
-    <style>
-    :root { color-scheme: light dark; }
-    body { margin: 0; height: 100vh; display: flex; align-items: center; justify-content: center;
-           font: 15px -apple-system, BlinkMacSystemFont, sans-serif;
-           background: radial-gradient(circle at 30% 20%, #2b2f4a, #12131c 70%); color: #f2f2f7; }
-    .card { text-align: center; max-width: 420px; padding: 40px; }
-    .ring { width: 64px; height: 64px; margin: 0 auto 24px; border-radius: 50%;
-            border: 3px solid rgba(255,255,255,.15); border-top-color: #8e8cf7; }
-    h1 { font-size: 26px; font-weight: 600; margin: 0 0 10px; letter-spacing: -.3px; }
-    p { color: rgba(242,242,247,.65); line-height: 1.5; margin: 0; }
-    .site { color: #c9c8ff; }
-    </style></head>
-    <body><div class="card"><div class="ring"></div>
-    <h1>Stay focused</h1>
-    <p><span class="site" id="site">This site</span> is blocked by FocusLock<span id="until"></span>.</p>
-    </div>
-    <script>
-    const q = new URLSearchParams(location.search);
-    const site = q.get("site"), until = q.get("until");
-    if (site) document.getElementById("site").textContent = site;
-    if (until) document.getElementById("until").textContent = " until " + until;
-    </script></body></html>
-    """
+    /// The page shown in place of a blocked site. Safari won't load file URLs set from AppleScript,
+    /// so it goes in a data: URL, with the site and end time filled in (no script needed).
+    static func html(site: String, until: String) -> String {
+        func esc(_ s: String) -> String {
+            s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;").replacingOccurrences(of: "\"", with: "&quot;")
+        }
+        let name = site.isEmpty ? "This site" : esc(site)
+        return """
+        <!DOCTYPE html><html><head><meta charset="utf-8"><title>Blocked by FocusLock</title>
+        <style>
+        body{margin:0;height:100vh;display:flex;align-items:center;justify-content:center;
+        font:15px -apple-system,BlinkMacSystemFont,sans-serif;color:#f2f2f7;
+        background:radial-gradient(circle at 30% 20%,#2b2f4a,#12131c 70%)}
+        .c{text-align:center;max-width:440px;padding:40px}
+        .i{width:56px;height:56px;margin:0 auto 22px;border-radius:50%;display:flex;align-items:center;
+        justify-content:center;background:rgba(142,140,247,.16);color:#b9b7ff;font-size:26px}
+        h1{font-size:26px;font-weight:600;margin:0 0 10px;letter-spacing:-.3px}
+        p{color:rgba(242,242,247,.65);line-height:1.5;margin:0}
+        b{color:#d6d5ff;font-weight:500}
+        </style></head><body><div class="c"><div class="i">&#9673;</div>
+        <h1>Stay focused</h1><p><b>\(name)</b> is blocked by FocusLock until \(esc(until)).</p>
+        </div></body></html>
+        """
+    }
 
     static func url(site: String, until: Date) -> String {
-        if (try? String(contentsOf: blockedPageFile, encoding: .utf8)) != html {
-            try? writeAtomically(html, to: blockedPageFile)
-        }
         let f = DateFormatter()
         f.dateFormat = "h:mm a"
-        var c = URLComponents(url: blockedPageFile, resolvingAgainstBaseURL: false) ?? URLComponents()
-        c.queryItems = [URLQueryItem(name: "site", value: site), URLQueryItem(name: "until", value: f.string(from: until))]
-        // Safe inside an AppleScript string: no quotes or backslashes survive percent-encoding
-        return (c.url?.absoluteString ?? blockedPageFile.absoluteString)
-            .replacingOccurrences(of: "\"", with: "%22").replacingOccurrences(of: "\\", with: "%5C")
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: " -_.!~*()")
+        allowed = allowed.intersection(CharacterSet(charactersIn: Unicode.Scalar(0x20)!..<Unicode.Scalar(0x7F)!))
+        // Percent-encoded, so no quote or backslash can end the AppleScript string it's put in
+        let body = html(site: site, until: f.string(from: until))
+            .addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+        return "data:text/html;charset=utf-8," + body.replacingOccurrences(of: " ", with: "%20")
     }
 
     /// "Blocking Discord, 25 websites and 2 keywords".
@@ -644,7 +641,7 @@ enum FeatureCLI {
             let profiles = ProfileStore.load()
             for s in list { print(describe(s, profiles: profiles)) }
             if let n = ScheduleStore.next() {
-                let f = DateFormatter(); f.dateFormat = "EEE h:mm a"
+                let f = DateFormatter(); f.dateFormat = "EEE MMM d, h:mm a"
                 print("Next: \(n.schedule.name), \(f.string(from: n.start))")
             }
         case "add":
