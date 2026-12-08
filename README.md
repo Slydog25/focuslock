@@ -1,6 +1,6 @@
 # FocusLock
 
-Locks your Mac for a set time: either the whole screen, so the only thing you can use is Spotify's playback controls, or everything except the apps and websites you choose.
+Locks your Mac for a set time: the whole screen (only Spotify's playback controls stay usable), everything except the apps and websites you choose, or just the apps and websites that distract you.
 
 ![FocusLock lock screen](screenshots/lock-screen.jpg)
 
@@ -13,6 +13,13 @@ The core idea is accountability. You give your 40-digit emergency code to someon
 - Lock for 30 min, 1 hr, 2 hrs, a custom length, or until a set time. A lock can be up to 12 hours.
 - Pomodoro mode: locked focus blocks (25 min by default) with short breaks in between. Your Mac is unlocked during a break, with a small panel in the corner showing the countdown, and locks again when the break ends. Ending or changing a session during a break still needs the code.
 - Lock focus to chosen apps and websites: instead of locking the whole screen, a timer, "until" or Pomodoro lock can keep you in several apps (other apps are hidden and you're sent back if you switch) and limit Safari, Chrome, Arc, Brave, Edge or Vivaldi to a list of websites (tabs on other sites are sent back to an allowed one; subdomains count, so google.com allows all of Google). A floating timer bar shows the time left as a ring, the current track and album art, and takes your code if you need out; it collapses to a small pill. With Accessibility access, other apps' full-screen windows are taken out of full screen during focus, so you can't swipe over to them, and put back afterwards; the apps you chose keep theirs. With websites set, other browsers (such as Firefox) can't be used, since their tabs can't be checked. This mode is softer than the full lock: macOS only lets FocusLock block Cmd-Tab while its own window is in front.
+- Block distractions: the opposite of the above. Everything stays open except the apps, websites and preset categories (social, video, news, shopping, games) you block, plus any page whose address contains a keyword. A website rule can be a path, such as youtube.com/shorts. Blocked tabs are never closed or reloaded, so unsaved work in them is kept: FocusLock switches you to another tab or opens a "Stay focused" page instead.
+- Website blocker for every browser (optional): a small system helper that blocks the websites of a block-mode lock in every browser and app, including Firefox. It needs your password once to install (Settings in the launcher, or `focuslock netblock install`), and only blocks while a lock asks it to.
+- Profiles: save a setup, such as Study or Work, from the Focus page and switch to it in one click.
+- Schedules: weekly locks that start by themselves, such as weekdays 9 AM to 12 PM with the Study profile.
+- History: focus time today and over the last 7 days, your streak, and each session with how it ended and how many times something blocked was opened.
+- Emergency passes (optional): 0 to 3 a week that end a lock without the code. Lowering the number takes effect at once; raising it takes a week, so it can't be raised to get out of a lock.
+- Hooks: an executable `start` or `end` file in `~/Library/Application Support/FocusLock/hooks` runs when a lock starts or ends.
 - Pomodoro suggestions: presets drawn from break-taking research (classic 25/5, short 12/3 sprints, 50/10 deep work, 52/17), each labelled with how strong its evidence is. A "See research" page summarises the studies and links to each source.
 - Full-screen lock on every display that blocks Cmd-Tab, Force Quit, the Dock and the menu bar.
 - Spotify play, pause, skip and volume controls, with the album art as the background.
@@ -68,9 +75,24 @@ Usage:
   focuslock textphrase       Set a phrase that unlocks when texted
   focuslock textphrase off   Disable text-message unlock
   focuslock pomodoro [25/5x4]  Focus/break rounds (minutes; s suffix for seconds)
-  Add --app APP (repeatable) to stay in chosen apps, and --site DOMAIN
-  (repeatable, needs a browser in --app) to limit browsers to those websites
-  (works with start, until and pomodoro).
+  focuslock pass             End the lock with an emergency pass, if one is left
+
+  Options for start, until and pomodoro:
+    --app APP          Stay in chosen apps (repeatable)
+    --site SITE        Limit browsers to these websites (needs a browser in --app).
+                       A path such as youtube.com/feed works too.
+    --block            Block the --app apps and --site sites instead, and leave the rest open
+    --category NAME    With --block: block a preset list (social, video, news, shopping, games)
+    --keyword WORD     With --block: block pages whose address contains WORD
+    --network          With --block: also block the sites in every browser and app
+                       (needs the website blocker: focuslock netblock install)
+    --profile NAME     Use a saved profile
+
+  focuslock profile list|add|remove      Saved lock setups (focuslock profile add for options)
+  focuslock schedule list|add|remove|on|off  Weekly locks that start by themselves
+  focuslock history [--all|clear]        Focus time, streak and recent sessions
+  focuslock passes [0-3]                 Emergency passes a week (raising takes a week)
+  focuslock netblock status|install|uninstall  Website blocker for every browser
   focuslock setup            Run the Spotify permission setup
   focuslock help             Show this help
 ```
@@ -103,13 +125,15 @@ Without the certificate secrets the workflow still publishes an unsigned DMG. To
 When no lock is running, run these in Terminal, then delete FocusLock from Applications:
 
 ```
+~/Applications/FocusLock.app/Contents/Resources/focuslock netblock uninstall 2>/dev/null || /Applications/FocusLock.app/Contents/Resources/focuslock netblock uninstall
 launchctl bootout gui/$(id -u)/com.focuslock.agent 2>/dev/null
-rm -f ~/Library/LaunchAgents/com.focuslock.agent.plist
+launchctl bootout gui/$(id -u)/com.focuslock.scheduler 2>/dev/null
+rm -f ~/Library/LaunchAgents/com.focuslock.agent.plist ~/Library/LaunchAgents/com.focuslock.scheduler.plist
 rm -rf ~/Library/Application\ Support/FocusLock
 defaults delete com.focuslock.app 2>/dev/null
 ```
 
-The last line also deletes your emergency code and text-unlock settings. You can then remove FocusLock from System Settings > Privacy & Security > Accessibility and Full Disk Access.
+The first line removes the website blocker, if you installed it, and asks for your password. The last line also deletes your emergency code and text-unlock settings. You can then remove FocusLock from System Settings > Privacy & Security > Accessibility and Full Disk Access.
 
 ## Safety
 
