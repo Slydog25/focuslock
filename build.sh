@@ -18,12 +18,13 @@ OBJ=build/obj; mkdir -p $OBJ
 for arch in arm64 x86_64; do
   swiftc -O -swift-version 5 -parse-as-library -target $arch-apple-macos14 \
     src/Core.swift src/FocusLock.swift src/Launcher.swift src/Tutorial.swift src/LockIn.swift \
-    src/Session.swift src/Updates.swift \
+    src/Session.swift src/Updates.swift src/Plans.swift src/Features.swift \
     -o "$OBJ/FocusLock-$arch" -framework Cocoa -framework CryptoKit
 done
 lipo -create "$OBJ/FocusLock-arm64" "$OBJ/FocusLock-x86_64" -output "$APP/Contents/MacOS/FocusLock"
 # The launcher starts locks through the bundled CLI
 install -m 755 src/focuslock "$APP/Contents/Resources/focuslock"
+install -m 755 src/focuslock-netblock "$APP/Contents/Resources/focuslock-netblock"
 install -m 644 LICENSE "$APP/Contents/Resources/LICENSE"
 # Ad-hoc signing by default. Set FOCUSLOCK_SIGN_IDENTITY (and FOCUSLOCK_KEYCHAIN if the identity
 # lives in its own keychain) to sign with a fixed certificate, so macOS keeps the Accessibility
@@ -39,6 +40,7 @@ else
   codesign --force --sign - "$APP" >/dev/null 2>&1
 fi
 zsh -n src/focuslock
+zsh -n src/focuslock-netblock
 if [[ "${1:-}" == --install ]]; then
   mkdir -p ~/Applications ~/.local/bin
   # Move rather than copy, so Spotlight and Launchpad only ever see one FocusLock

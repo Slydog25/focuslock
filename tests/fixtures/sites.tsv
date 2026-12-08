@@ -1,0 +1,17 @@
+# input<TAB>expected normalised site rule ("-" = rejected). Escapes: \t \n \r \\ \uXXXX
+youtube.com	youtube.com
+https://www.YouTube.com/	youtube.com
+youtube.com/shorts	youtube.com/shorts
+https://www.youtube.com/Shorts/abc?x=1#t	youtube.com/shorts/abc
+reddit.com/r/all/	reddit.com/r/all
+reddit.com//r//all	reddit.com/r/all
+example.com:8080/a	example.com/a
+example.com?q=/x	example.com
+example.com#/frag	example.com
+a://b://c.com/x	-
+http://x.y/p q	-
+x.y/p q	-
+localhost/x	-
+\tdocs.google.com/document/d/ABC \n	docs.google.com/document/d/abc
+docs.google.com/a%20b	docs.google.com/a%20b
+example.com/caf\u00e9	-

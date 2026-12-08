@@ -1,0 +1,296 @@
+#!/bin/zsh
+# Copyright (C) 2026 Slydog25. SPDX-License-Identifier: GPL-3.0-only
+#
+# FocusLock's system-wide website blocker. Runs as root (LaunchDaemon com.focuslock.netblock) and
+# blocks sites for every browser and app by adding them to /etc/hosts while a lock asks for it.
+#
+#   focuslock-netblock run HOME UID       Daemon loop (what launchd runs)
+#   focuslock-netblock once HOME UID      One pass of the loop (tests)
+#   focuslock-netblock install RESOURCES HOME UID   Install and start the daemon (as root)
+#   focuslock-netblock uninstall          Stop and remove it, unless a block is running (as root)
+#
+# The user's lock writes a request file; the daemon keeps its own root-owned copy of the block
+# (the "active" file), so deleting or editing the request during a break or in Terminal can't
+# end or soften it. A new request is only taken if it's at least as strict: same or later end,
+# every host still listed, breaks no longer. The block ends at its end time, early only for an
+# unlock token whose SHA-256 matches the session's code or text phrase, or for an emergency pass
+# while the weekly allowance recorded at the start isn't used up.
+emulate -L zsh
+set -u
+setopt extended_glob
+
+LABEL=com.focuslock.netblock
+HELPER=/Library/PrivilegedHelperTools/$LABEL
+DAEMON_PLIST=/Library/LaunchDaemons/$LABEL.plist
+HOSTS=/etc/hosts
+STATE_DIR="/Library/Application Support/FocusLock"
+TEST=0
+# Tests point the files elsewhere. Never as root, so launchd's copy can't be redirected.
+if [[ "${FL_NB_TEST:-}" == 1 && $EUID -ne 0 ]]; then
+  TEST=1
+  HOSTS=${FL_NB_HOSTS:?}
+  STATE_DIR=${FL_NB_STATE:?}
+fi
+BEGIN_MARK="# BEGIN FocusLock (do not edit; removed when the block ends)"
+END_MARK="# END FocusLock"
+HOST_RE='^[a-z0-9-]+(\.[a-z0-9-]+)+$'
+HEX_RE='^[0-9a-f]{64}$'
+NUM_RE='^[0-9]+$'
+
+now() {
+  if (( TEST )) && [[ -n "${FL_NB_NOW:-}" ]]; then print -r -- $FL_NB_NOW; else date +%s; fi
+}
+
+log() { print -r -- "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$STATE_DIR/netblock.log" 2>/dev/null; }
+
+# Reads a block file into the B_ variables. Returns 1 if it isn't a valid block.
+# Only plain files are read, at most 64 KB, so a link to a device can't stall the daemon.
+read_block() {  # FILE [OWNER_UID]
+  local file=$1 owner=${2:-}
+  B_SESSION="" B_END="" B_POM="" B_CODE="" B_TEXT="" B_PASSES=0 B_ADOPTED=0
+  B_HOSTS=()
+  [[ -f "$file" && ! -L "$file" ]] || return 1
+  if [[ -n "$owner" ]]; then
+    [[ "$(stat -f %u "$file" 2>/dev/null || stat -c %u "$file" 2>/dev/null)" == "$owner" ]] || return 1
+  fi
+  local line key val
+  local -a f
+  while IFS= read -r line; do
+    f=(${=line})
+    (( ${#f} >= 2 )) || continue
+    key=${f[1]} val=${f[2]}
+    case $key in
+      session) [[ $val =~ $NUM_RE ]] && B_SESSION=$val ;;
+      end) [[ $val =~ $NUM_RE ]] && B_END=$val ;;
+      adopted) [[ $val =~ $NUM_RE ]] && B_ADOPTED=$val ;;
+      pomodoro)
+        if (( ${#f} == 5 )) && [[ ${f[2]} =~ $NUM_RE && ${f[3]} =~ $NUM_RE && ${f[4]} =~ $NUM_RE && ${f[5]} =~ $NUM_RE ]] \
+           && (( f[2] > 0 && f[4] > 0 )); then
+          B_POM="${f[2]} ${f[3]} ${f[4]} ${f[5]}"
+        fi ;;
+      codehash) [[ $val =~ $HEX_RE ]] && B_CODE=$val ;;
+      texthash) [[ $val =~ $HEX_RE ]] && B_TEXT=$val ;;
+      passes) [[ $val =~ $NUM_RE ]] && (( val <= 3 )) && B_PASSES=$val ;;
+      host)
+        if [[ $val =~ $HOST_RE ]] && (( ${#val} <= 253 && ${#B_HOSTS} < 600 && ${B_HOSTS[(Ie)$val]} == 0 )); then
+          B_HOSTS+=($val)
+        fi ;;
+    esac
+  done < <(head -c 65536 "$file" 2>/dev/null)
+  [[ -n "$B_SESSION" && -n "$B_END" && -n "$B_CODE" ]] && (( ${#B_HOSTS} > 0 ))
+}
+
+write_active() {  # writes the A_ variables
+  mkdir -p "$STATE_DIR"
+  {
+    print -r -- "session $A_SESSION"
+    print -r -- "end $A_END"
+    print -r -- "adopted $A_ADOPTED"
+    [[ -n "$A_POM" ]] && print -r -- "pomodoro $A_POM"
+    print -r -- "codehash $A_CODE"
+    [[ -n "$A_TEXT" ]] && print -r -- "texthash $A_TEXT"
+    print -r -- "passes $A_PASSES"
+    local h
+    for h in "${A_HOSTS[@]}"; do print -r -- "host $h"; done
+  } > "$STATE_DIR/active.tmp" && mv -f "$STATE_DIR/active.tmp" "$STATE_DIR/active"
+}
+
+load_active() {
+  A_SESSION="" A_END=0 A_POM="" A_CODE="" A_TEXT="" A_PASSES=0 A_ADOPTED=0
+  A_HOSTS=()
+  read_block "$STATE_DIR/active" || return 1
+  A_SESSION=$B_SESSION A_END=$B_END A_POM=$B_POM A_CODE=$B_CODE A_TEXT=$B_TEXT
+  A_PASSES=$B_PASSES A_ADOPTED=$B_ADOPTED
+  A_HOSTS=("${B_HOSTS[@]}")
+}
+
+clear_active() {  # REASON
+  [[ -n "$A_SESSION" ]] && print -r -- "$A_SESSION" > "$STATE_DIR/cleared"
+  rm -f "$STATE_DIR/active"
+  log "block $A_SESSION ended: $1"
+  A_SESSION="" A_END=0 A_POM="" A_HOSTS=()
+}
+
+# Is the active block in a focus phase (or not a Pomodoro at all)?
+in_focus() {  # NOW
+  [[ -z "$A_POM" ]] && return 0
+  local -a p; p=(${=A_POM})
+  local focus=${p[1]} brk=${p[2]} start=${p[4]}
+  local cycle=$(( focus + brk )) e=$(( $1 - start ))
+  (( e < 0 )) && e=0
+  (( e - (e / cycle) * cycle < focus ))
+}
+
+# Hosts to write for the block: each listed host and its common subdomains (hosts has no wildcards).
+# Must match FocusLockCore.hostsEntries.
+expand_hosts() {
+  local h s
+  OUT_HOSTS=()
+  for h in "$@"; do
+    OUT_HOSTS+=($h)
+    for s in www m mobile web app; do
+      [[ $h == $s.* ]] || OUT_HOSTS+=("$s.$h")
+    done
+  done
+}
+
+apply_hosts() {  # HOST...
+  local current wanted section="" h
+  current=$(cat "$HOSTS" 2>/dev/null) || current=""
+  # Drop our old section (and anything after a stray BEGIN without END)
+  local -a keep; keep=()
+  local skip=0 line
+  for line in "${(@f)current}"; do
+    if [[ "$line" == "# BEGIN FocusLock"* ]]; then skip=1; continue; fi
+    if (( skip )) && [[ "$line" == "$END_MARK" ]]; then skip=0; continue; fi
+    (( skip )) || keep+=("$line")
+  done
+  wanted="${(F)keep}"
+  if (( $# > 0 )); then
+    expand_hosts "$@"
+    section="$BEGIN_MARK"
+    for h in "${OUT_HOSTS[@]}"; do section+=$'\n'"0.0.0.0 $h"$'\n'":: $h"; done
+    section+=$'\n'"$END_MARK"
+    wanted="${wanted%%$'\n'#}"$'\n'"$section"
+  fi
+  [[ "$wanted" == "$current" ]] && return 0
+  print -r -- "$wanted" > "$HOSTS.focuslock-tmp" || return 1
+  chmod 644 "$HOSTS.focuslock-tmp"
+  mv -f "$HOSTS.focuslock-tmp" "$HOSTS"
+  if (( ! TEST )); then
+    dscacheutil -flushcache 2>/dev/null
+    killall -HUP mDNSResponder 2>/dev/null
+  fi
+  log "hosts: $# sites blocked"
+}
+
+sha256() { printf %s "$1" | shasum -a 256 | cut -d' ' -f1; }
+
+step() {  # HOME UID
+  local home=$1 uid=$2
+  local dir="$home/Library/Application Support/FocusLock"
+  local t; t=$(now)
+  mkdir -p "$STATE_DIR"
+  load_active
+  if [[ -n "$A_SESSION" ]] && (( A_END <= t )); then clear_active "time up"; fi
+
+  # A new or stricter request from the user's lock
+  local cleared=""; cleared=$(cat "$STATE_DIR/cleared" 2>/dev/null) || cleared=""
+  if read_block "$dir/netblock" "$uid" && (( B_END > t )) && [[ "$B_SESSION" != "$cleared" ]]; then
+    if [[ -z "$A_SESSION" ]]; then
+      if (( B_END - t <= 43200 + 600 )); then
+        A_SESSION=$B_SESSION A_END=$B_END A_POM=$B_POM A_CODE=$B_CODE A_TEXT=$B_TEXT
+        A_PASSES=$B_PASSES A_ADOPTED=$t A_HOSTS=("${B_HOSTS[@]}")
+        write_active
+        log "block $A_SESSION started: ${#A_HOSTS} sites until $A_END"
+      fi
+    elif [[ "$B_SESSION" == "$A_SESSION" ]]; then
+      # Same session: may only grow. Code, phrase and passes stay as they were at the start.
+      local ok=1 h
+      (( B_END >= A_END )) || ok=0
+      for h in "${A_HOSTS[@]}"; do (( ${B_HOSTS[(Ie)$h]} )) || ok=0; done
+      [[ -z "$A_POM" && -n "$B_POM" ]] && ok=0
+      [[ -n "$A_POM" && -n "$B_POM" && "$A_POM" != "$B_POM" ]] && ok=0
+      if (( ok )) && { (( B_END != A_END )) || (( ${#B_HOSTS} != ${#A_HOSTS} )) || [[ "$B_POM" != "$A_POM" ]]; }; then
+        A_END=$B_END A_POM=$B_POM A_HOSTS=("${B_HOSTS[@]}")
+        write_active
+        log "block $A_SESSION extended: ${#A_HOSTS} sites until $A_END"
+      fi
+    fi
+  fi
+
+  # An early end: the code or phrase (hashed), or an emergency pass
+  local tok="$dir/netblock-unlock"
+  if [[ -n "$A_SESSION" && -f "$tok" && ! -L "$tok" ]]; then
+    local mtime owner
+    mtime=$(stat -f %m "$tok" 2>/dev/null || stat -c %Y "$tok" 2>/dev/null || echo 0)
+    owner=$(stat -f %u "$tok" 2>/dev/null || stat -c %u "$tok" 2>/dev/null || echo -1)
+    if [[ "$owner" == "$uid" ]] && (( mtime >= A_ADOPTED )); then
+      local token; token=$(head -c 1024 "$tok" 2>/dev/null | head -n 1)
+      if [[ "$token" == pass ]]; then
+        local used=0 u
+        if [[ -f "$STATE_DIR/passes-used" ]]; then
+          for u in $(cat "$STATE_DIR/passes-used"); do
+            [[ $u =~ $NUM_RE ]] && (( u > t - 604800 )) && (( used++ ))
+          done
+        fi
+        if (( used < A_PASSES )); then
+          print -r -- "$t" >> "$STATE_DIR/passes-used"
+          clear_active "emergency pass"
+        fi
+      elif [[ -n "$token" ]]; then
+        local hsh; hsh=$(sha256 "$token")
+        if [[ "$hsh" == "$A_CODE" || ( -n "$A_TEXT" && "$hsh" == "$A_TEXT" ) ]]; then
+          clear_active "unlocked"
+        fi
+      fi
+    fi
+  fi
+
+  if [[ -n "$A_SESSION" ]] && in_focus $t; then
+    apply_hosts "${A_HOSTS[@]}"
+  else
+    apply_hosts
+  fi
+}
+
+xml_escape() {
+  local s=$1
+  s=${s//&/&amp;}; s=${s//</&lt;}; s=${s//>/&gt;}
+  print -r -- "$s"
+}
+
+cmd_install() {  # RESOURCES HOME UID
+  local res=$1 home=$2 uid=$3
+  [[ $EUID -eq 0 ]] || { print -u2 "Run as root"; exit 1; }
+  [[ -d "$home" && $uid =~ $NUM_RE && -f "$res/focuslock-netblock" ]] || { print -u2 "Bad arguments"; exit 1; }
+  mkdir -p /Library/PrivilegedHelperTools "$STATE_DIR"
+  install -m 755 -o root -g wheel "$res/focuslock-netblock" "$HELPER"
+  chown root:wheel "$STATE_DIR"; chmod 755 "$STATE_DIR"
+  cat > "$DAEMON_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/zsh</string><string>$HELPER</string><string>run</string>
+    <string>$(xml_escape "$home")</string><string>$uid</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>5</integer>
+</dict></plist>
+EOF
+  chown root:wheel "$DAEMON_PLIST"; chmod 644 "$DAEMON_PLIST"
+  launchctl bootout system/$LABEL 2>/dev/null
+  launchctl bootstrap system "$DAEMON_PLIST" || { print -u2 "Couldn't start the helper"; exit 1; }
+  log "installed for $home"
+  print "Installed"
+}
+
+cmd_uninstall() {
+  [[ $EUID -eq 0 ]] || { print -u2 "Run as root"; exit 1; }
+  load_active
+  if [[ -n "$A_SESSION" ]] && (( A_END > $(now) )); then
+    print -u2 "A system-wide block is running until $(date -r $A_END '+%-I:%M %p'). Try again after it ends."
+    exit 3
+  fi
+  launchctl bootout system/$LABEL 2>/dev/null
+  rm -f "$DAEMON_PLIST" "$HELPER"
+  apply_hosts
+  rm -rf "$STATE_DIR"
+  print "Removed"
+}
+
+case "${1:-}" in
+  run)
+    shift
+    (( $# == 2 )) || { print -u2 "Usage: $0 run HOME UID"; exit 1; }
+    log "started for $1"
+    while true; do step "$1" "$2"; sleep 2; done
+    ;;
+  once) shift; (( $# == 2 )) || exit 1; step "$1" "$2" ;;
+  install) shift; (( $# == 3 )) || { print -u2 "Usage: $0 install RESOURCES HOME UID"; exit 1; }; cmd_install "$@" ;;
+  uninstall) cmd_uninstall ;;
+  *) print -u2 "Usage: $0 run|once|install|uninstall"; exit 1 ;;
+esac

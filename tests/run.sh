@@ -21,7 +21,7 @@ tests/cli.zsh check || rc=1
 
 if (( swift )); then
   print "== Swift core fixtures"
-  swiftc -swift-version 5 src/Core.swift tests/swift/main.swift -o $OUT/core-tests
+  swiftc -swift-version 5 src/Core.swift src/Plans.swift tests/swift/main.swift -o $OUT/core-tests
   $OUT/core-tests check tests/fixtures || rc=1
 fi
 
@@ -35,7 +35,7 @@ gen_inputs() {  # KIND
     print -r -- "${line%%$'\t'*}"
   done < $file
   local -a pieces
-  if [[ $kind == domain ]]; then
+  if [[ $kind == domain || $kind == site ]]; then
     pieces=(a B z 0 9 - . .. / '?' '#' : 8080 @ _ ' ' '\t' '\n' www. WWW. com org co.uk
             http:// HTTPS:// :// ' ' 'É' x-y)
   else
@@ -48,11 +48,12 @@ gen_inputs() {  # KIND
     for (( j = 0; j < n; j++ )); do line+=${pieces[RANDOM % $#pieces + 1]}; done
     print -r -- "$line"
   done
-  [[ $kind == domain ]] || return 0
+  [[ $kind == domain || $kind == site ]] || return 0
   # Mostly valid URLs with a twist, so the agreement check covers accepted domains too
   local -a pre=('' '' 'https://' 'HTTP://' 'www.' 'https://www.' ' ' '\t' 'a://b://')
   local -a host=(example.com Docs.Google.COM my-site.io sub.a.b.co.uk 127.0.0.1 x.y)
-  local -a post=('' '' '/' '/p/q' '?a=b' '#f' ':443' '.' '..' ' ' '\n' '/?r=http://z.com' '@x.com')
+  local -a post=('' '' '/' '/p/q' '?a=b' '#f' ':443' '.' '..' ' ' '\n' '/?r=http://z.com' '@x.com'
+                 '/Shorts' '//a//b/' '/a b' '/%20' '/x?y=/z' ':8080/p/' '/a;b=c' '/É')
   for (( i = 0; i < 300; i++ )); do
     print -r -- "${pre[RANDOM % $#pre + 1]}${host[RANDOM % $#host + 1]}${post[RANDOM % $#post + 1]}"
   done
@@ -73,7 +74,7 @@ gen_phases() {
 
 if (( swift )); then
   print "== Agreement between src/focuslock and src/Core.swift"
-  for kind in domain phrase phase; do
+  for kind in domain site phrase phase; do
     if [[ $kind == phase ]]; then gen_phases > $OUT/$kind.in; else gen_inputs $kind > $OUT/$kind.in; fi
     tests/cli.zsh $kind < $OUT/$kind.in > $OUT/$kind.zsh.out
     $OUT/core-tests $kind < $OUT/$kind.in > $OUT/$kind.swift.out
