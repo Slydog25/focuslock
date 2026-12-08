@@ -1121,8 +1121,12 @@ enum FullScreenControl {
                     var titleValue: CFTypeRef?
                     let title = AXUIElementCopyAttributeValue(item, kAXTitleAttribute as CFString, &titleValue) == .success
                         ? (titleValue as? String) : nil
-                    var isExit = title?.lowercased() == (enter ? "enter full screen" : "exit full screen")
-                    if !isExit {
+                    let lower = title?.lowercased()
+                    var isExit = lower == (enter ? "enter full screen" : "exit full screen")
+                    // The shortcut fallback must not press the opposite item: when a window finishes
+                    // going full screen just before this, Enter has become Exit (same Ctrl+Cmd+F)
+                    let opposite = enter ? "exit full screen" : "enter full screen"
+                    if !isExit, lower != opposite {
                         var charValue: CFTypeRef?
                         var modsValue: CFTypeRef?
                         let char = AXUIElementCopyAttributeValue(item, "AXMenuItemCmdChar" as CFString, &charValue) == .success

@@ -1888,7 +1888,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 if ok {
                     self.exitMethodByPID[w.pid] = method
                     flLog("fullscreen visit \(app.bundleIdentifier ?? String(w.pid))#\(w.windowID) focused=\(focused) switched=\(switched) method=\(method)")
-                    self.recordFullScreened(w)
+                    self.recordFullScreened(w, slow: true)
                     self.visitFullScreenWindows(index + 1, wins: wins, elements: elements, li: li, gen: gen)
                 } else {
                     attempt(i + 1)
@@ -1898,9 +1898,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         attempt(0)
     }
 
-    private func recordFullScreened(_ w: FullScreenControl.FSWindow) {
+    /// `slow`: the window ignored the background request and had to be brought to the front to leave
+    /// full screen. Such windows usually need the same at restore, so they are restored first.
+    private func recordFullScreened(_ w: FullScreenControl.FSWindow, slow: Bool = false) {
         guard let id = NSRunningApplication(processIdentifier: w.pid)?.bundleIdentifier else { return }
-        fullScreenedByLockIn.insert("\(id) \(w.windowID)")
+        let entry = "\(id) \(w.windowID)"
+        // Keep the slow mark if an earlier lock-in pass (before a break) recorded it
+        if slow || fullScreenedByLockIn.contains(entry + " slow") {
+            fullScreenedByLockIn.remove(entry)
+            fullScreenedByLockIn.insert(entry + " slow")
+        } else {
+            fullScreenedByLockIn.insert(entry)
+        }
         saveFullScreened()
     }
 
@@ -1932,11 +1941,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         if !fullScreenedByLockIn.isEmpty {
             usleep(400_000)   // let the unhidden apps become visible before going full screen
             var wanted: [String: Set<UInt32>] = [:]
+            var slowWindows: Set<UInt32> = []
             for entry in fullScreenedByLockIn {
                 let parts = entry.split(separator: " ")
                 guard let first = parts.first else { continue }
                 let wid = parts.count > 1 ? UInt32(parts[1]) : nil
                 wanted[String(first), default: []].formUnion(wid.map { [$0] } ?? [])
+                if let wid = wid, parts.count > 2, parts[2] == "slow" { slowWindows.insert(wid) }
             }
             // Find every window and read its title first, while they're all on this desktop: once a
             // window goes full screen onto its own desktop, the others' titles can't be read any more
@@ -1956,81 +1967,88 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                 }
                 plan.append((app, id, elements))
             }
+            // Restore order matters. Once a window goes full screen, the screen moves to its desktop,
+            // and a window that has to be brought to the front first (Chrome usually does, for one of
+            // its windows) can then no longer be reached and stays a normal window. So the windows
+            // that needed that at lock start go first, while everything is still on this desktop.
+            var queue: [(app: NSRunningApplication, id: String, wid: UInt32, el: AXUIElement)] = []
             for (app, id, elements) in plan {
+                for (wid, el) in elements.sorted(by: { $0.key < $1.key }) { queue.append((app, id, wid, el)) }
+            }
+            queue = queue.filter { slowWindows.contains($0.wid) } + queue.filter { !slowWindows.contains($0.wid) }
+            for (app, id, wid, el) in queue {
                 let pid = app.processIdentifier
-                for (wid, el) in elements {
-                    // The window server's answer; AXFullScreen on a remote element can lag or stay stale
-                    let isFull = { FullScreenControl.isWindowFullScreen(wid) || FullScreenControl.isFullScreen(el) }
-                    if isFull() { continue }
-                    let t0 = Date()
-                    FullScreenControl.setFullScreen(el, true)
-                    var ok = blockUntil(0.6, isFull)
-                    var method = "ax"
-                    if !ok {
-                        // Background apps often ignore it (Preview, Qt apps, windows on another desktop):
-                        // bring that window to the front first, then try AX, the app's menu, then the keys
-                        // In front, focused, and its desktop done switching in (requests sent mid-switch get lost)
-                        let inFront = {
-                            FullScreenControl.isFrontmost(pid: pid)
-                                && FullScreenControl.focusedWindowIs(pid: pid, windowID: wid)
-                                && FullScreenControl.isWindowOnScreen(wid)
+                // The window server's answer; AXFullScreen on a remote element can lag or stay stale
+                let isFull = { FullScreenControl.isWindowFullScreen(wid) || FullScreenControl.isFullScreen(el) }
+                if isFull() { continue }
+                let t0 = Date()
+                FullScreenControl.setFullScreen(el, true)
+                var ok = blockUntil(0.6, isFull)
+                var method = "ax"
+                if !ok {
+                    // Background apps often ignore it (Preview, Qt apps, windows on another desktop):
+                    // bring that window to the front first, then try AX, the app's menu, then the keys
+                    // In front, focused, and its desktop done switching in (requests sent mid-switch get lost)
+                    let inFront = {
+                        FullScreenControl.isFrontmost(pid: pid)
+                            && FullScreenControl.focusedWindowIs(pid: pid, windowID: wid)
+                            && FullScreenControl.isWindowOnScreen(wid)
+                    }
+                    _ = FullScreenControl.focusWindow(pid: pid, windowID: wid, element: el)
+                    var focused = blockUntil(0.8, inFront)
+                    // SkyLight doesn't switch desktops for some apps (Preview); choosing the window from
+                    // its Window menu does, and then SkyLight can bring the app forward
+                    if !focused {
+                        let pressed = titles[wid].map { FullScreenControl.focusViaWindowMenu(pid: pid, title: $0) }
+                            ?? FullScreenControl.focusViaWindowMenu(pid: pid, window: el)
+                        // Leaving another full-screen desktop takes a moment; keep asking until it's in front
+                        for _ in 0..<(pressed ? 5 : 0) {
+                            usleep(250_000)
+                            _ = FullScreenControl.focusWindow(pid: pid, windowID: wid, element: el)
+                            if blockUntil(0.35, inFront) { focused = true; break }
                         }
-                        _ = FullScreenControl.focusWindow(pid: pid, windowID: wid, element: el)
-                        var focused = blockUntil(0.8, inFront)
-                        // SkyLight doesn't switch desktops for some apps (Preview); choosing the window from
-                        // its Window menu does, and then SkyLight can bring the app forward
-                        if !focused {
-                            let pressed = titles[wid].map { FullScreenControl.focusViaWindowMenu(pid: pid, title: $0) }
-                                ?? FullScreenControl.focusViaWindowMenu(pid: pid, window: el)
-                            // Leaving another full-screen desktop takes a moment; keep asking until it's in front
-                            for _ in 0..<(pressed ? 5 : 0) {
-                                usleep(250_000)
-                                _ = FullScreenControl.focusWindow(pid: pid, windowID: wid, element: el)
-                                if blockUntil(0.35, inFront) { focused = true; break }
-                            }
-                            if !focused { flLog("restore: window menu pressed=\(pressed), still not in front") }
+                        if !focused { flLog("restore: window menu pressed=\(pressed), still not in front") }
+                    }
+                    // After an earlier window went full screen, this one is on a desktop that isn't
+                    // showing. Activating the app makes macOS switch to the desktop with its windows,
+                    // which focusing one window doesn't always do (Safari, TextEdit, Preview)
+                    if !focused {
+                        app.activate(options: [.activateAllWindows])
+                        for _ in 0..<6 {
+                            usleep(250_000)
+                            _ = FullScreenControl.focusWindow(pid: pid, windowID: wid, element: el)
+                            if blockUntil(0.35, inFront) { focused = true; break }
                         }
-                        // After an earlier window went full screen, this one is on a desktop that isn't
-                        // showing. Activating the app makes macOS switch to the desktop with its windows,
-                        // which focusing one window doesn't always do (Safari, TextEdit, Preview)
-                        if !focused {
-                            app.activate(options: [.activateAllWindows])
-                            for _ in 0..<6 {
-                                usleep(250_000)
-                                _ = FullScreenControl.focusWindow(pid: pid, windowID: wid, element: el)
-                                if blockUntil(0.35, inFront) { focused = true; break }
-                            }
-                            flLog("restore: activate app, in front=\(focused)")
+                        flLog("restore: activate app, in front=\(focused)")
+                    }
+                    if focused {
+                        usleep(250_000)   // let the switch animation finish
+                        method = "focus+ax"
+                        FullScreenControl.setFullScreen(el, true)
+                        ok = blockUntil(0.6, isFull)
+                        var usedMenu = false
+                        if !ok, FullScreenControl.exitViaMenu(pid: pid, enter: true) {
+                            method = "focus+menu"
+                            usedMenu = true
+                            ok = blockUntil(2.0, isFull)
                         }
-                        if focused {
-                            usleep(250_000)   // let the switch animation finish
-                            method = "focus+ax"
-                            FullScreenControl.setFullScreen(el, true)
-                            ok = blockUntil(0.6, isFull)
-                            var usedMenu = false
-                            if !ok, FullScreenControl.exitViaMenu(pid: pid, enter: true) {
-                                method = "focus+menu"
-                                usedMenu = true
-                                ok = blockUntil(2.0, isFull)
-                            }
-                            // The shortcut toggles, so only when there was no menu item: after a menu press
-                            // that is still animating it would undo it. The keys go to whatever is in front.
-                            if !ok, !usedMenu, inFront() {
-                                method = "focus+keys"
-                                FullScreenControl.sendToggleFullScreenShortcut()
-                                ok = blockUntil(1.0, isFull)
-                            }
-                        } else {
-                            // Not confirmed in front, but the app may still take the request
-                            method = "nofocus+ax"
-                            FullScreenControl.setFullScreen(el, true)
+                        // The shortcut toggles, so only when there was no menu item: after a menu press
+                        // that is still animating it would undo it. The keys go to whatever is in front.
+                        if !ok, !usedMenu, inFront() {
+                            method = "focus+keys"
+                            FullScreenControl.sendToggleFullScreenShortcut()
                             ok = blockUntil(1.0, isFull)
                         }
+                    } else {
+                        // Not confirmed in front, but the app may still take the request
+                        method = "nofocus+ax"
+                        FullScreenControl.setFullScreen(el, true)
+                        ok = blockUntil(1.0, isFull)
                     }
-                    flLog("restore fullscreen \(id)#\(wid) ok=\(ok) method=\(method) "
-                          + String(format: "%.1fs", Date().timeIntervalSince(t0)))
-                    if ok { usleep(500_000) }   // let the animation finish before the next window
                 }
+                flLog("restore fullscreen \(id)#\(wid) ok=\(ok) method=\(method) "
+                      + String(format: "%.1fs", Date().timeIntervalSince(t0)))
+                if ok { usleep(500_000) }   // let the animation finish before the next window
             }
             fullScreenedByLockIn.removeAll()
             try? FileManager.default.removeItem(at: fullScreenAppsFile)
