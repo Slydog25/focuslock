@@ -16,16 +16,15 @@ final class Box<T>: ObservableObject {
 // MARK: - Look
 
 enum Theme {
-    static let accent = Color(red: 0.56, green: 0.55, blue: 0.97)
-    static let accentSoft = Color(red: 0.56, green: 0.55, blue: 0.97).opacity(0.16)
-    static let green = Color(red: 0.40, green: 0.82, blue: 0.62)
-    static let amber = Color(red: 0.98, green: 0.74, blue: 0.36)
-    static let red = Color(red: 0.97, green: 0.45, blue: 0.47)
-    static let card = Color.white.opacity(0.045)
-    static let cardStroke = Color.white.opacity(0.08)
-    static let background = LinearGradient(
-        colors: [Color(red: 0.075, green: 0.078, blue: 0.13), Color(red: 0.10, green: 0.10, blue: 0.17)],
-        startPoint: .top, endPoint: .bottom)
+    // System colors, as in FocusLock 1.x: the user's accent color on the standard dark window
+    static let accent = Color.accentColor
+    static let accentSoft = Color.accentColor.opacity(0.18)
+    static let green = Color(nsColor: .systemGreen)
+    static let amber = Color(nsColor: .systemOrange)
+    static let red = Color(nsColor: .systemRed)
+    static let card = Color.white.opacity(0.05)
+    static let cardStroke = Color(nsColor: .separatorColor)
+    static let background = Color(nsColor: .windowBackgroundColor)
 }
 
 struct Card<Content: View>: View {
@@ -149,7 +148,7 @@ struct LauncherRoot: View {
         HStack(spacing: 0) {
             Sidebar()
                 .frame(width: 210)
-                .background(Color.black.opacity(0.18))
+                .background(Color(nsColor: .underPageBackgroundColor))
             Divider().opacity(0.4)
             ZStack {
                 Theme.background
@@ -162,7 +161,6 @@ struct LauncherRoot: View {
             }
         }
         .ignoresSafeArea(edges: .top)
-        .tint(Theme.accent)
         .preferredColorScheme(.dark)
     }
 }
@@ -192,6 +190,7 @@ struct Sidebar: View {
                     .font(.system(size: 12)).foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
+            .focusable(false)
             .padding(14)
         }
     }
@@ -491,7 +490,8 @@ struct UpdateBanner: View {
 struct SetupEditor: View {
     @EnvironmentObject var model: LauncherModel
     @Binding var setup: FocusProfile
-    var onModeChange: (FocusProfile.Mode) -> Void = { _ in }
+    /// Handles a mode change itself when set (the Focus page keeps separate lists per mode).
+    var onModeChange: ((FocusProfile.Mode) -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -513,8 +513,7 @@ struct SetupEditor: View {
     func modeTile(_ mode: FocusProfile.Mode, _ title: String, _ symbol: String, _ detail: String) -> some View {
         let selected = setup.mode == mode
         return Button {
-            setup.mode = mode
-            onModeChange(mode)
+            if let f = onModeChange { f(mode) } else { setup.mode = mode }
         } label: {
             VStack(alignment: .leading, spacing: 8) {
                 Image(systemName: symbol).font(.system(size: 18, weight: .medium))

@@ -400,8 +400,18 @@ final class LauncherModel: ObservableObject {
         }
     }
 
+    /// Each mode keeps its own lists: the apps you stay in are not the apps you block.
     func setMode(_ m: FocusProfile.Mode) {
-        setup.mode = m
+        guard m != setup.mode else { return }
+        var byMode: [String: FocusProfile] = [:]
+        if let data = defaults.data(forKey: "setupByMode"),
+           let saved = try? JSONDecoder().decode([String: FocusProfile].self, from: data) { byMode = saved }
+        byMode[setup.mode.rawValue] = setup
+        if let data = try? JSONEncoder().encode(byMode) { defaults.set(data, forKey: "setupByMode") }
+        var next = byMode[m.rawValue] ?? FocusProfile(id: "current", name: "Custom", mode: m)
+        next.id = "current"
+        next.mode = m
+        setup = next
         if m != .screen { askAccessibilityIfNeeded() }
     }
 
