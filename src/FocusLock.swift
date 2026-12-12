@@ -759,6 +759,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     var fullScreenRetried = false
     /// Apps whose full-screen windows are still being taken out of full screen; hidden once done
     var fullScreenPendingPIDs: Set<pid_t> = []
+    /// True once the slow desktop-by-desktop pass has started ("thorough" mode only)
+    var fullScreenVisiting = false
     var needsWindowMenu: Set<pid_t> = []
     var exitMethodByPID: [pid_t: String] = [:]
     var termSource: DispatchSourceSignal?
@@ -1572,9 +1574,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         }
     }
 
+    /// How other apps' full-screen windows are handled at lock start: "fast" (default), "instant" or
+    /// "thorough"; see startFullScreenExit.
+    static var fullScreenExitMode: String {
+        let d = UserDefaults.standard
+        if let m = d.string(forKey: "FullScreenExitMode")?.lowercased(),
+           ["instant", "fast", "thorough"].contains(m) { return m }
+        return d.bool(forKey: "ThoroughFullScreenExit") ? "thorough" : "fast"
+    }
+
     /// Takes other full-screen windows out of full screen where macOS allows it, so there are fewer
-    /// Spaces to swipe to. First a direct pass sets each window through Accessibility (works across
-    /// Spaces); then, for any window still full screen, jump to its Space and exit it there.
+    /// Spaces to swipe to: every app in parallel through Accessibility (works across Spaces), each
+    /// app hidden as soon as its windows are out. Only "thorough" mode then visits the Space of any
+    /// window still full screen.
     func startFullScreenExit(_ li: LockIn) {
         guard FullScreenControl.isTrusted else {
             flLog("fullscreen: not trusted")
@@ -1594,6 +1606,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             "\(NSRunningApplication(processIdentifier: $0.pid)?.bundleIdentifier ?? String($0.pid))#\($0.windowID)"
         }.joined(separator: ","))
         guard !targets.isEmpty else { return }
+        // "instant" leaves other apps' windows full screen and just hides the apps, like any other
+        // (everything is gone in a few milliseconds; swiping to such a desktop is caught by the
+        // usual enforcement). "fast", the default, takes them out of full screen without switching
+        // desktops; "thorough" also visits the desktop of any window that won't leave (slow).
+        // Set with: defaults write com.focuslock.app FullScreenExitMode instant|fast|thorough
+        let mode = Self.fullScreenExitMode
+        guard mode != "instant" else {
+            flLog("fullscreen: instant mode, hiding without leaving full screen")
+            return
+        }
 
         // Hide everything that has no full-screen window right away, so only those take time
         let fullScreenPIDs = Set(targets.map(\.pid))
@@ -1619,54 +1641,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             }
         }
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            // Look up every app's windows at once
+        // Fast pass (default): every app at once, without ever switching desktops. Within one app the
+        // windows go one at a time, since an app animates one full-screen change at a time and drops a
+        // request that arrives during another (why several Chrome windows used to stay full screen).
+        // Each app is hidden the moment its first window is out, so nothing lands visibly on the
+        // desktop; windows that still won't leave full screen by the deadline stay full screen on
+        // their own desktop with the app hidden. The old desktop-by-desktop pass (8-20 s, the screen
+        // flipping between desktops) runs only in "thorough" mode.
+        let thorough = mode == "thorough"
+        fullScreenVisiting = false
+        let started = Date()
+        let deadline = started.addingTimeInterval(thorough ? 1.6 : 2.5)
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             let groups = Array(Dictionary(grouping: targets, by: \.pid))
-            var found = [[UInt32: AXUIElement]](repeating: [:], count: groups.count)
+            var elements: [UInt32: AXUIElement] = [:]
             let lock = NSLock()
             DispatchQueue.concurrentPerform(iterations: groups.count) { i in
-                let r = FullScreenControl.windowElements(pid: groups[i].key, wanted: Set(groups[i].value.map(\.windowID)))
-                lock.lock(); found[i] = r; lock.unlock()
-            }
-            var elements: [UInt32: AXUIElement] = [:]
-            for r in found { elements.merge(r) { a, _ in a } }
-            var direct: [UInt32] = []
-            for w in targets {
-                if let el = elements[w.windowID], FullScreenControl.setFullScreen(el, false) {
-                    direct.append(w.windowID)
-                    usleep(80_000)   // a short gap; back-to-back requests sometimes get dropped
+                let pid = groups[i].key
+                let wins = groups[i].value
+                let els = FullScreenControl.windowElements(pid: pid, wanted: Set(wins.map(\.windowID)))
+                lock.lock(); elements.merge(els) { a, _ in a }; lock.unlock()
+                let app = NSRunningApplication(processIdentifier: pid)
+                var hidden = false
+                for w in wins {
+                    guard let el = els[w.windowID], Date() < deadline else { continue }
+                    let t = Date()
+                    var how = FullScreenControl.exitAndWait(el, windowID: w.windowID, deadline: deadline)
+                    if how == nil && hidden {
+                        // The app may ignore requests while hidden: show it for one more try
+                        app?.unhide()
+                        hidden = false
+                        how = FullScreenControl.exitAndWait(el, windowID: w.windowID, deadline: deadline)
+                        how = how.map { $0 + "+unhidden" }
+                    }
+                    flLog("fullscreen: \(app?.bundleIdentifier ?? String(pid))#\(w.windowID) "
+                          + "\(how ?? "still full screen") in \(Int(Date().timeIntervalSince(t) * 1000)) ms")
+                    // Out of full screen, the window is back on an ordinary desktop: hide the app at once
+                    if how != nil, !hidden {
+                        app?.hide()
+                        hidden = true
+                        if let id = app?.bundleIdentifier {
+                            DispatchQueue.main.async { MainActor.assumeIsolated { self?.noteHiddenByLockIn(id) } }
+                        }
+                    }
                 }
             }
-            // Wait only as long as the exits are still happening: stop when every requested window is
-            // out, or nothing has changed for 0.5 s (max 1.6 s)
-            let start = Date()
-            var lastChange = Date()
-            var lastCount = -1
-            while Date().timeIntervalSince(start) < 1.6 {
-                let full = Set(FullScreenControl.fullScreenWindows().map(\.windowID))
-                let pending = direct.filter { full.contains($0) }.count
-                if pending == 0 { break }
-                if pending != lastCount { lastCount = pending; lastChange = Date() }
-                if Date().timeIntervalSince(lastChange) > 0.5 && Date().timeIntervalSince(start) > 0.8 { break }
-                usleep(100_000)
-            }
-            let still = Set(FullScreenControl.fullScreenWindows().map(\.windowID))
-            let leftover = targets.filter { still.contains($0.windowID) }
-            let exited = targets.filter { !still.contains($0.windowID) }
             let els = elements
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self = self else { return }
-                    flLog("fullscreen: element found for \(els.count)/\(targets.count), direct exit \(direct.count), still full screen \(leftover.count)")
+                    let still = FullScreenControl.fullScreenWindowIDs()
+                    let leftover = targets.filter { still.contains($0.windowID) }
+                    let exited = targets.filter { !still.contains($0.windowID) }
+                    flLog("fullscreen: fast pass \(Int(Date().timeIntervalSince(started) * 1000)) ms, element found for \(els.count)/\(targets.count), out \(exited.count), still full screen \(leftover.count)")
                     for w in exited { self.recordFullScreened(w) }
                     guard self.inLockIn, gen == self.fullScreenExitGeneration else { return }
-                    // Apps whose windows all left full screen in the direct pass: hide them now instead
-                    // of after the slower one-by-one pass below
-                    self.fullScreenPendingPIDs = Set(leftover.map(\.pid))
-                    self.hideDisallowedApps(li, running: NSWorkspace.shared.runningApplications,
-                                            except: self.fullScreenPendingPIDs)
-                    // Windows still full screen: jump to each one's Space and exit it there
-                    self.visitFullScreenWindows(0, wins: leftover, elements: els, li: li, gen: gen)
+                    if thorough && !leftover.isEmpty {
+                        // Windows still full screen: jump to each one's Space and exit it there
+                        self.fullScreenVisiting = true
+                        self.fullScreenPendingPIDs = Set(leftover.map(\.pid))
+                        self.hideDisallowedApps(li, running: NSWorkspace.shared.runningApplications,
+                                                except: self.fullScreenPendingPIDs)
+                        self.visitFullScreenWindows(0, wins: leftover, elements: els, li: li, gen: gen)
+                        return
+                    }
+                    // Done: hide everything still showing, full-screen leftovers included
+                    self.fullScreenPendingPIDs = []
+                    self.fullScreenExitInProgress = false
+                    self.lastOpenAttempt = .distantPast
+                    self.enforceLockIn(li)
+                    flLog("fullscreen: done in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
                 }
             }
         }
@@ -2120,17 +2164,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         }
     }
 
+    /// Remembers an app hidden outside hideDisallowedApps, so it comes back when the lock ends.
+    func noteHiddenByLockIn(_ id: String) {
+        guard !hiddenByLockIn.contains(id) else { return }
+        hiddenByLockIn.insert(id)
+        try? hiddenByLockIn.sorted().joined(separator: "\n")
+            .write(to: hiddenAppsFile, atomically: true, encoding: .utf8)
+    }
+
     func enforceLockIn(_ li: LockIn) {
         let running = NSWorkspace.shared.runningApplications
-        if fullScreenExitInProgress {
+        if fullScreenExitInProgress && fullScreenVisiting {
             // Leave the apps still being taken out of full screen alone (and don't change the front
             // app mid-switch), but keep everything else hidden, including apps opened meanwhile
             hideDisallowedApps(li, running: running, except: fullScreenPendingPIDs)
             return
         }
+        // The fast pass never switches desktops, so the focus app can come forward meanwhile; only
+        // the apps it is still working on are left for it to hide
+        let pending: Set<pid_t> = fullScreenExitInProgress ? fullScreenPendingPIDs : []
         let me = ProcessInfo.processInfo.processIdentifier
         if li.blockMode {
-            enforceBlockList(li, running: running, me: me)
+            enforceBlockList(li, running: running, me: me, except: pending)
             return
         }
         let allowedApps = running.filter {
@@ -2141,7 +2196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
            li.allowsApp(front) {
             lastAllowedApp = front
         }
-        hideDisallowedApps(li, running: running)
+        hideDisallowedApps(li, running: running, except: pending)
         for app in allowedApps where app.isHidden {
             app.unhide()
         }
@@ -2179,13 +2234,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
     /// Block mode: every app stays usable except the blocked ones, which are hidden whenever they
     /// show up. Nothing is opened in their place, and apps the user hid themselves stay hidden.
-    func enforceBlockList(_ li: LockIn, running: [NSRunningApplication], me: pid_t) {
+    func enforceBlockList(_ li: LockIn, running: [NSRunningApplication], me: pid_t, except: Set<pid_t> = []) {
         let front = NSWorkspace.shared.frontmostApplication
         if let id = front?.bundleIdentifier, li.allowsApp(id), front?.processIdentifier != me {
             lastAllowedApp = id
         }
         let frontBlocked = front.map { $0.processIdentifier != me && !li.allowsApp($0.bundleIdentifier) } ?? false
-        hideDisallowedApps(li, running: running)
+        hideDisallowedApps(li, running: running, except: except)
         if let front = front, frontBlocked {
             if front.activationPolicy != .regular, let id = front.bundleIdentifier, !id.hasPrefix("com.apple.") {
                 _ = front.hide()

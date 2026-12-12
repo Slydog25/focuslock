@@ -8,7 +8,12 @@ let lockInFile = supportDir.appendingPathComponent("lockin")
 let hiddenAppsFile = supportDir.appendingPathComponent("hiddenapps")
 let debugLogFile = supportDir.appendingPathComponent("debug.log")
 
-private let flLogFormatter = ISO8601DateFormatter()   // thread-safe; creating one per line is slow
+/// Thread-safe; creating one per line is slow. Milliseconds, so lock-start timings can be measured.
+private let flLogFormatter: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return f
+}()
 private let flLogLock = NSLock()
 /// debug.log is rotated to debug.log.1 past this size, so it can't grow without limit
 let flLogMaxBytes: UInt64 = 1_000_000
@@ -1318,6 +1323,44 @@ enum FullScreenControl {
             }
         }
         return false
+    }
+
+    /// Presses the window's green full-screen button through Accessibility. Reaches windows on other
+    /// desktops like the AXFullScreen attribute does, but goes through the button's own action, which
+    /// some apps (Chrome) honour when they ignore the attribute for a window that isn't showing.
+    @discardableResult
+    nonisolated static func pressFullScreenButton(_ window: AXUIElement) -> Bool {
+        AXUIElementSetMessagingTimeout(window, 0.5)
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window, "AXFullScreenButton" as CFString, &value) == .success,
+              let button = value, CFGetTypeID(button) == AXUIElementGetTypeID() else { return false }
+        return AXUIElementPerformAction(button as! AXUIElement, kAXPressAction as CFString) == .success
+    }
+
+    /// Asks for a window to leave full screen and waits (polling every 10 ms) until the window server
+    /// no longer lists it as full screen. Tries the AXFullScreen attribute, then the green button if
+    /// the window is still full screen and the app hasn't started leaving it. Returns how it got out,
+    /// or nil if it's still full screen at `deadline`. Safe to call off the main thread.
+    nonisolated static func exitAndWait(_ window: AXUIElement, windowID: UInt32, deadline: Date) -> String? {
+        func out(within seconds: TimeInterval) -> Bool {
+            let end = min(deadline, Date().addingTimeInterval(seconds))
+            repeat {
+                if !fullScreenWindowIDs().contains(windowID) { return true }
+                usleep(10_000)
+            } while Date() < end
+            return !fullScreenWindowIDs().contains(windowID)
+        }
+        if setFullScreen(window, false), out(within: 1.0) { return "ax" }
+        // The button toggles, so press it only while the app still reports the window as full screen
+        // (if it is on its way out already, pressing would send it back in)
+        if Date() < deadline, isFullScreen(window), pressFullScreenButton(window), out(within: 1.0) { return "button" }
+        if Date() < deadline, isFullScreen(window), setFullScreen(window, false), out(within: 1.0) { return "ax-retry" }
+        return nil
+    }
+
+    /// Ids of every window that is currently full screen (one window-server query).
+    nonisolated static func fullScreenWindowIDs() -> Set<UInt32> {
+        Set(fullScreenWindows().map(\.windowID))
     }
 
     nonisolated static func isFullScreen(_ window: AXUIElement) -> Bool {
