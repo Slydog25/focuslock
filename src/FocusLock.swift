@@ -1574,13 +1574,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         }
     }
 
-    /// How other apps' full-screen windows are handled at lock start: "fast" (default), "instant" or
+    /// How other apps' full-screen windows are handled at lock start: "instant" (default), "fast" or
     /// "thorough"; see startFullScreenExit.
     static var fullScreenExitMode: String {
         let d = UserDefaults.standard
         if let m = d.string(forKey: "FullScreenExitMode")?.lowercased(),
            ["instant", "fast", "thorough"].contains(m) { return m }
-        return d.bool(forKey: "ThoroughFullScreenExit") ? "thorough" : "fast"
+        return d.bool(forKey: "ThoroughFullScreenExit") ? "thorough" : "instant"
     }
 
     /// Takes other full-screen windows out of full screen where macOS allows it, so there are fewer
@@ -1606,14 +1606,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             "\(NSRunningApplication(processIdentifier: $0.pid)?.bundleIdentifier ?? String($0.pid))#\($0.windowID)"
         }.joined(separator: ","))
         guard !targets.isEmpty else { return }
-        // "instant" leaves other apps' windows full screen and just hides the apps, like any other
-        // (everything is gone in a few milliseconds; swiping to such a desktop is caught by the
-        // usual enforcement). "fast", the default, takes them out of full screen without switching
-        // desktops; "thorough" also visits the desktop of any window that won't leave (slow).
+        // "instant", the default, hides every app at once (full-screen ones included, so everything is
+        // gone in a few milliseconds), then asks the hidden windows to leave full screen in the
+        // background. "fast" keeps full-screen apps showing until their windows are out (up to 2.5 s)
+        // without switching desktops; "thorough" also visits the desktop of any window that won't
+        // leave (the old 8-21 s behaviour).
         // Set with: defaults write com.focuslock.app FullScreenExitMode instant|fast|thorough
         let mode = Self.fullScreenExitMode
         guard mode != "instant" else {
-            flLog("fullscreen: instant mode, hiding without leaving full screen")
+            startInstantFullScreenExit(li, targets: targets)
             return
         }
 
@@ -1641,7 +1642,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             }
         }
 
-        // Fast pass (default): every app at once, without ever switching desktops. Within one app the
+        // Fast pass ("fast" mode): every app at once, without ever switching desktops. Within one app the
         // windows go one at a time, since an app animates one full-screen change at a time and drops a
         // request that arrives during another (why several Chrome windows used to stay full screen).
         // Each app is hidden the moment its first window is out, so nothing lands visibly on the
@@ -1711,6 +1712,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
                     self.lastOpenAttempt = .distantPast
                     self.enforceLockIn(li)
                     flLog("fullscreen: done in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
+                }
+            }
+        }
+    }
+
+    /// "instant" mode (default): every disallowed app is hidden at once, full-screen ones included, so
+    /// the screen is clear in milliseconds. Then, in the background and without ever showing an app or
+    /// switching desktops, each hidden window is asked to leave full screen so fewer desktops are left
+    /// behind. A window that won't leave while hidden stays full screen on its own desktop with its
+    /// app hidden; swiping there is caught by the usual enforcement.
+    private func startInstantFullScreenExit(_ li: LockIn, targets: [FullScreenControl.FSWindow]) {
+        let started = Date()
+        fullScreenPendingPIDs = []
+        fullScreenExitInProgress = false
+        hideDisallowedApps(li, running: NSWorkspace.shared.runningApplications)
+        flLog("fullscreen: instant, everything hidden in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
+        let gen = fullScreenExitGeneration
+        let deadline = started.addingTimeInterval(3)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let groups = Array(Dictionary(grouping: targets, by: \.pid))
+            DispatchQueue.concurrentPerform(iterations: groups.count) { i in
+                let pid = groups[i].key
+                let wins = groups[i].value
+                let els = FullScreenControl.windowElements(pid: pid, wanted: Set(wins.map(\.windowID)))
+                let id = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? String(pid)
+                // One window at a time per app: an app drops a request that arrives mid-animation
+                for w in wins {
+                    guard let el = els[w.windowID], Date() < deadline else { continue }
+                    let t = Date()
+                    let how = FullScreenControl.exitAndWait(el, windowID: w.windowID, deadline: deadline)
+                    flLog("fullscreen: hidden \(id)#\(w.windowID) \(how ?? "still full screen") in \(Int(Date().timeIntervalSince(t) * 1000)) ms")
+                }
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self = self, self.inLockIn, gen == self.fullScreenExitGeneration else { return }
+                    let still = FullScreenControl.fullScreenWindowIDs()
+                    let exited = targets.filter { !still.contains($0.windowID) }
+                    for w in exited { self.recordFullScreened(w) }
+                    // Anything that showed itself while leaving full screen is hidden again here
+                    self.enforceLockIn(li)
+                    flLog("fullscreen: instant background pass \(Int(Date().timeIntervalSince(started) * 1000)) ms, out \(exited.count)/\(targets.count)")
                 }
             }
         }
