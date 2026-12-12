@@ -105,7 +105,9 @@ load_active() {
 }
 
 clear_active() {  # REASON
-  [[ -n "$A_SESSION" ]] && print -r -- "$A_SESSION" > "$STATE_DIR/cleared"
+  # A block ended early isn't taken up again. One that ran out may be: if the clock was set
+  # forward, the lock moves its end later and asks again.
+  [[ -n "$A_SESSION" && "$1" != "time up" ]] && print -r -- "$A_SESSION" > "$STATE_DIR/cleared"
   rm -f "$STATE_DIR/active"
   log "block $A_SESSION ended: $1"
   A_SESSION="" A_END=0 A_POM="" A_HOSTS=()
@@ -190,7 +192,12 @@ step() {  # HOME UID
       (( B_END >= A_END )) || ok=0
       for h in "${A_HOSTS[@]}"; do (( ${B_HOSTS[(Ie)$h]} )) || ok=0; done
       [[ -z "$A_POM" && -n "$B_POM" ]] && ok=0
-      [[ -n "$A_POM" && -n "$B_POM" && "$A_POM" != "$B_POM" ]] && ok=0
+      # The Pomodoro may only move later together with the end (the lock does this when the
+      # clock is set forward, so breaks stay where they were in real time)
+      if [[ -n "$A_POM" && -n "$B_POM" && "$A_POM" != "$B_POM" ]]; then
+        local -a ap bp; ap=(${=A_POM}); bp=(${=B_POM})
+        if [[ "${ap[1,3]}" != "${bp[1,3]}" ]] || (( bp[4] - ap[4] != B_END - A_END )); then ok=0; fi
+      fi
       if (( ok )) && { (( B_END != A_END )) || (( ${#B_HOSTS} != ${#A_HOSTS} )) || [[ "$B_POM" != "$A_POM" ]]; }; then
         A_END=$B_END A_POM=$B_POM A_HOSTS=("${B_HOSTS[@]}")
         write_active

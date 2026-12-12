@@ -208,7 +208,8 @@ final class ConfirmButton: NSButton {
     private let onConfirm: () -> Void
     private var armedUntil = Date.distantPast
 
-    init(title: String, confirmTitle: String, size: CGFloat, color: NSColor, onConfirm: @escaping () -> Void) {
+    init(title: String, confirmTitle: String, size: CGFloat, color: NSColor, symbol: String = "ticket",
+         onConfirm: @escaping () -> Void) {
         self.normalTitle = title
         self.confirmTitle = confirmTitle
         self.onConfirm = onConfirm
@@ -217,7 +218,7 @@ final class ConfirmButton: NSButton {
         isBordered = false
         font = NSFont.systemFont(ofSize: size)
         contentTintColor = color
-        image = NSImage(systemSymbolName: "ticket", accessibilityDescription: nil)?
+        image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: size - 1, weight: .regular))
         imagePosition = .imageLeading
         target = self

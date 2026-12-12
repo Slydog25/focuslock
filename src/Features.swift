@@ -361,6 +361,7 @@ enum Scheduler {
     }
 
     static func tick(now: Date = Date()) {
+        ScheduleNotice.check(now: now)
         guard !lockIsActive else { return }
         let profiles = ProfileStore.load()
         let defaults = UserDefaults.standard

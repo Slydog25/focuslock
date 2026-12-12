@@ -16,7 +16,10 @@ The core idea is accountability. You give your 40-digit emergency code to someon
 - Block distractions: the opposite of the above. Everything stays open except the apps, websites and preset categories (social, video, news, shopping, games) you block, plus any page whose address contains a keyword. A website rule can be a path, such as youtube.com/shorts. Blocked tabs are never closed or reloaded, so unsaved work in them is kept: FocusLock switches you to another tab or opens a "Stay focused" page instead.
 - Website blocker for every browser (optional): a small system helper that blocks the websites of a block-mode lock in every browser and app, including Firefox. It needs your password once to install (Settings in the launcher, or `focuslock netblock install`), and only blocks while a lock asks it to.
 - Profiles: save a setup, such as Study or Work, from the Focus page and switch to it in one click.
-- Schedules: weekly locks that start by themselves, such as weekdays 9 AM to 12 PM with the Study profile.
+- Schedules: weekly locks that start by themselves, such as weekdays 9 AM to 12 PM with the Study profile. A notification 5 minutes before a scheduled lock gives you time to save your work (macOS asks once to allow notifications).
+- Add time to a running lock: "Add 15 min" on the lock screen, the menu bar item, or `focuslock extend`. No code is needed, since more time is never a way out. Timer and "until" locks only, up to 12 hours from now.
+- Menu bar item (Settings > Show in the menu bar): start your next lock or a saved profile in one click without opening the window, and see the time left during an app or block lock or a Pomodoro break. FocusLock stays in the menu bar when its window is closed and opens there at login.
+- Changing the Mac's clock doesn't end a lock early: setting it forward moves the lock's end, breaks and the website blocker's end along with it, and doesn't free up an emergency pass. (This is tracked from the time since the Mac started, so it can't follow a clock change made while the Mac is restarting.)
 - History: focus time today and over the last 7 days, your streak, and each session with how it ended and how many times something blocked was opened.
 - Emergency passes (optional): 0 to 3 a week that end a lock without the code. Lowering the number takes effect at once; raising it takes a week, so it can't be raised to get out of a lock.
 - Hooks: an executable `start` or `end` file in `~/Library/Application Support/FocusLock/hooks` runs when a lock starts or ends.
@@ -76,6 +79,7 @@ Usage:
   focuslock textphrase off   Disable text-message unlock
   focuslock pomodoro [25/5x4]  Focus/break rounds (minutes; s suffix for seconds)
   focuslock pass             End the lock with an emergency pass, if one is left
+  focuslock extend [DURATION]  Add time to the running lock (default 15m; not Pomodoro)
 
   Options for start, until and pomodoro:
     --app APP          Stay in chosen apps (repeatable)
@@ -128,7 +132,8 @@ When no lock is running, run these in Terminal, then delete FocusLock from Appli
 ~/Applications/FocusLock.app/Contents/Resources/focuslock netblock uninstall 2>/dev/null || /Applications/FocusLock.app/Contents/Resources/focuslock netblock uninstall
 launchctl bootout gui/$(id -u)/com.focuslock.agent 2>/dev/null
 launchctl bootout gui/$(id -u)/com.focuslock.scheduler 2>/dev/null
-rm -f ~/Library/LaunchAgents/com.focuslock.agent.plist ~/Library/LaunchAgents/com.focuslock.scheduler.plist
+launchctl bootout gui/$(id -u)/com.focuslock.menubar 2>/dev/null
+rm -f ~/Library/LaunchAgents/com.focuslock.agent.plist ~/Library/LaunchAgents/com.focuslock.scheduler.plist ~/Library/LaunchAgents/com.focuslock.menubar.plist
 rm -rf ~/Library/Application\ Support/FocusLock
 defaults delete com.focuslock.app 2>/dev/null
 ```

@@ -1128,6 +1128,9 @@ struct SettingsPage: View {
                     SectionLabel("More")
                     Toggle("Check for updates automatically", isOn: Binding(get: { UpdateChecker.automatic },
                                                                            set: { UpdateChecker.automatic = $0; model.objectWillChange.send() }))
+                    Toggle("Show in the menu bar", isOn: Binding(get: { LauncherMenuBar.enabled },
+                                                                 set: { LauncherController.shared?.setMenuBarEnabled($0); model.objectWillChange.send() }))
+                        .help("Start your next lock from the menu bar, and see the time left during a lock. FocusLock stays in the menu bar when this window is closed, and opens there at login.")
                     HStack {
                         Button("Check for updates now") { model.checkForUpdates() }
                         Button("Open hooks folder") {

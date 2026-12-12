@@ -28,31 +28,35 @@ let passcodeTextFile = supportDir.appendingPathComponent("passcode.txt")
 
 @MainActor
 final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private static var shared: LauncherController?
+    private(set) static var shared: LauncherController?
     private var window: NSWindow!
     let model = LauncherModel()
+    private var menuBar: LauncherMenuBar?
+    private var startHidden = false
 
-    static func run() {
+    static func run(hidden: Bool = false) {
         let controller = LauncherController()
+        controller.startHidden = hidden
         shared = controller
         NSApp.delegate = controller
         NSApp.run()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.regular)
+        NSApp.setActivationPolicy(startHidden ? .accessory : .regular)
         NSApp.appearance = NSAppearance(named: .darkAqua)
-        if !ensureInstalled() { return }
+        if !startHidden && !ensureInstalled() { return }
         buildMenu()
         // A lock holds the code in the keychain while it runs; get it back if that lock is over
         if !CodeCustody.sessionActive { CodeCustody.restore() }
         model.load()
+        menuBar = LauncherMenuBar(model: model) { [weak self] in self?.showWindow() }
         // First run: make an emergency code so there's always a way out
         if !FileManager.default.fileExists(atPath: hashFile.path) && model.savedCode == nil {
-            if model.generateCode() { model.codeVisible = true; model.page = .settings }
+            if model.generateCode() { model.codeVisible = true; model.page = .settings; startHidden = false }
         }
-        buildWindow()
-        NSApp.activate(ignoringOtherApps: true)
+        if startHidden { return }   // started at login: only the menu bar item until it's asked for
+        showWindow()
 
         UpdateChecker.checkIfDue { info in
             Task { @MainActor in LauncherController.shared?.model.update = info }
@@ -63,10 +67,41 @@ final class LauncherController: NSObject, NSApplicationDelegate, NSWindowDelegat
         }
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    /// With the menu bar item on, closing the window leaves FocusLock in the menu bar.
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !LauncherMenuBar.enabled }
+
+    func windowWillClose(_ notification: Notification) {
+        guard LauncherMenuBar.enabled, (notification.object as? NSWindow) === window else { return }
+        DispatchQueue.main.async { NSApp.setActivationPolicy(.accessory) }   // no Dock icon
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { showWindow() }
+        return true
+    }
 
     func applicationDidBecomeActive(_ notification: Notification) {
         model.refresh()
+        // Brought forward by a lock that just ended, or opened again from Finder
+        if window == nil || !window.isVisible { showWindow() }
+    }
+
+    /// Shows the launcher window, making it first if FocusLock started in the menu bar.
+    func showWindow() {
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+        if window == nil {
+            buildWindow()
+        } else {
+            window.makeKeyAndOrderFront(nil)
+        }
+        model.refresh()
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// The Settings toggle.
+    func setMenuBarEnabled(_ on: Bool) {
+        LauncherMenuBar.enabled = on
+        menuBar?.sync()
     }
 
     private func buildWindow() {
@@ -467,6 +502,8 @@ final class LauncherModel: ObservableObject {
             Self.showError("Couldn't save schedules", error.localizedDescription); return false
         }
         schedules = list
+        // For the heads-up a few minutes before a scheduled lock starts (macOS asks once)
+        if list.contains(where: { $0.enabled }) { ScheduleNotice.requestPermission() }
         return true
     }
 
