@@ -135,3 +135,84 @@ struct Pomodoro {
         }
     }
 }
+
+// MARK: - Clock changes
+
+/// Where the Mac's clock stood against a clock that can't be changed (time since boot, sleep
+/// included) the last time a lock looked. Lets a lock tell that the clock was set forward, so
+/// setting it forward during a break or an app or block lock doesn't end the lock early.
+struct ClockAnchor: Equatable {
+    var wall: Double        // the Mac's clock, epoch seconds
+    var mono: Double        // seconds since boot, counting sleep
+    var boot: String        // which boot `mono` counts from
+    var maxOffset: Double   // how far ahead of real time the clock has been put, at most
+
+    var dictionary: [String: Any] { ["wall": wall, "mono": mono, "boot": boot, "maxOffset": maxOffset] }
+
+    init(wall: Double, mono: Double, boot: String, maxOffset: Double = 0) {
+        self.wall = wall; self.mono = mono; self.boot = boot; self.maxOffset = maxOffset
+    }
+
+    init?(_ d: [String: Any]?) {
+        guard let d = d, let w = d["wall"] as? Double, let m = d["mono"] as? Double,
+              let b = d["boot"] as? String else { return nil }
+        self.init(wall: w, mono: m, boot: b, maxOffset: d["maxOffset"] as? Double ?? 0)
+    }
+}
+
+extension FocusLockCore {
+    /// Seconds a session should move later because the clock was set forward since `anchor`, and
+    /// the anchor to keep. Small steps add up until they pass `threshold`; setting the clock back
+    /// never moves a session earlier (it only makes the lock last longer). After a restart there's
+    /// nothing to compare with, so the anchor starts again.
+    static func clockShift(_ anchor: ClockAnchor?, wall: Double, mono: Double, boot: String,
+                           threshold: Double = 30) -> (shift: Int, anchor: ClockAnchor) {
+        guard let a = anchor, a.boot == boot, mono >= a.mono else {
+            return (0, ClockAnchor(wall: wall, mono: mono, boot: boot))
+        }
+        let offset = wall - (a.wall + (mono - a.mono))
+        guard offset > a.maxOffset + threshold else { return (0, a) }
+        var next = a
+        next.maxOffset = offset
+        return (Int((offset - a.maxOffset).rounded()), next)
+    }
+
+    /// The end file ("EPOCH\n") moved `seconds` later, or nil if it isn't one.
+    static func shiftEndFile(_ text: String, by seconds: Int) -> String? {
+        guard let end = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
+        return "\(end + seconds)\n"
+    }
+
+    /// The pomodoro file ("FOCUS BREAK ROUNDS START") with its start moved `seconds` later.
+    static func shiftPomodoroFile(_ text: String, by seconds: Int) -> String? {
+        let parts = text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard parts.count == 4, let start = Int(parts[3]) else { return nil }
+        return "\(parts[0]) \(parts[1]) \(parts[2]) \(start + seconds)\n"
+    }
+
+    /// The website blocker's request with its end moved `endBy` and its Pomodoro start `startBy`
+    /// seconds later. Other lines are kept as they are.
+    static func shiftNetblockRequest(_ text: String, endBy: Int, startBy: Int) -> String {
+        var lines: [String] = []
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
+            let f = line.split(separator: " ").map(String.init)
+            if f.count == 2, f[0] == "end", let e = Int(f[1]) {
+                lines.append("end \(e + endBy)")
+            } else if f.count == 5, f[0] == "pomodoro", let s = Int(f[4]) {
+                lines.append("pomodoro \(f[1]) \(f[2]) \(f[3]) \(s + startBy)")
+            } else {
+                lines.append(line)
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// How many seconds a lock ending at `end` can be extended by at `now`: at most `wanted`, and
+    /// not past 12 hours from now. Nil if no time can be added.
+    static func extensionAllowed(end: Double, now: Double, wanted: Int) -> Int? {
+        guard wanted > 0, end > now else { return nil }
+        let room = Int((now + 12 * 3600 - end).rounded(.down))
+        let secs = min(wanted, room)
+        return secs >= 60 ? secs : nil
+    }
+}

@@ -3,6 +3,8 @@
 # Tests the website blocker's logic (src/focuslock-netblock) on temporary files, without root.
 emulate -L zsh
 set -uo pipefail
+# As root the helper ignores the test paths and would edit the real /etc/hosts
+(( EUID != 0 )) || { print -u2 "Run the website blocker tests as a normal user, not root"; exit 1; }
 HERE="${0:A:h}"
 NB="$HERE/../src/focuslock-netblock"
 T=$(mktemp -d)
@@ -63,6 +65,16 @@ blocked b.com; (( $? != 0 )); expect "pass ends it" $?
 request 3002 $(( NOW + 4000 )) "" c.com; rm -f "$DIR/netblock-unlock"; step $(( NOW + 180 ))
 print pass > "$DIR/netblock-unlock"; settime "$DIR/netblock-unlock" $(( NOW + 185 )); step $(( NOW + 190 ))
 blocked c.com; expect "second pass in a week refused" $?
+
+# Clock set forward: the lock moves its session later and the blocker follows
+rm -rf "$T/state" "$DIR/netblock-unlock"; request 4000 9000 "100 50 3 4000" d.com; step 4000; blocked d.com; expect "pomodoro block starts" $?
+request 4000 9600 "100 50 3 4600" d.com; step 4100
+grep -q '^pomodoro 100 50 3 4600$' "$T/state/active"; expect "pomodoro moved with the end is taken" $?
+request 4000 9700 "100 50 3 4800" d.com; step 4200
+grep -q '^pomodoro 100 50 3 4600$' "$T/state/active"; expect "pomodoro moved more than the end is refused" $?
+request 4100 4300 "" e.com; rm -rf "$T/state"; step 4100; blocked e.com; expect "short block starts" $?
+step 4400; blocked e.com; (( $? != 0 )); expect "short block ends at its time" $?
+request 4100 5000 "" e.com; step 4410; blocked e.com; expect "same session taken again after time up, moved later" $?
 
 # Bad input is ignored
 { print "session 9"; print "end 99999999999"; print "codehash $CODEHASH"; print 'host evil.com;rm -rf /'; print 'host ../x' } > "$DIR/netblock"

@@ -113,6 +113,7 @@ func checkSwiftOnly() {
         expect("attributedBody", "bad \(bad.count) bytes", FocusLockCore.attributedBodyText(Data(bad)) ?? "nil", "nil")
     }
     checkPlans()
+    checkClock()
 
     #if os(macOS)
     // Blobs as the system archives them (Messages uses the same format)
@@ -263,4 +264,49 @@ case "domain", "phrase", "phase", "site":
 default:
     FileHandle.standardError.write(Data("Usage: core-tests check [DIR] | domain | phrase | phase\n".utf8))
     exit(2)
+}
+
+func checkClock() {
+    // Clock set forward: the session moves later by the jump; small steps add up; setting the
+    // clock back never moves it earlier; a new boot starts over.
+    let a0 = ClockAnchor(wall: 1000, mono: 50, boot: "A")
+    func run(_ a: ClockAnchor?, _ wall: Double, _ mono: Double, _ boot: String = "A") -> (Int, ClockAnchor) {
+        let r = FocusLockCore.clockShift(a, wall: wall, mono: mono, boot: boot)
+        return (r.shift, r.anchor)
+    }
+    var (s, a) = run(a0, 1010, 60)
+    expect("clock", "in step", "\(s)", "0")
+    (s, a) = run(a, 1010 + 3600, 60)
+    expect("clock", "set forward 1h", "\(s)", "3600")
+    (s, a) = run(a, 1020 + 3600, 70)
+    expect("clock", "then in step", "\(s)", "0")
+    (s, a) = run(a, 1020, 70)
+    expect("clock", "set back", "\(s)", "0")
+    (s, a) = run(a, 1020 + 3600, 70)
+    expect("clock", "forward again to where it was", "\(s)", "0")
+    var b = a0, total = 0
+    for i in 1...10 {   // ten 10-second steps
+        let r = FocusLockCore.clockShift(b, wall: 1000 + Double(i) * 10, mono: 50, boot: "A")
+        total += r.shift; b = r.anchor
+    }
+    expect("clock", "small steps add up", total >= 70 ? "moved" : "\(total)", "moved")
+    (s, a) = run(a0, 99999, 10, "B")
+    expect("clock", "new boot", "\(s) \(a.boot) \(Int(a.maxOffset))", "0 B 0")
+    let round = ClockAnchor(a0.dictionary)
+    expect("clock", "dictionary", round == a0 ? "same" : "different", "same")
+
+    expect("shift", "end", FocusLockCore.shiftEndFile("1000\n", by: 60) ?? "nil", "1060\n")
+    expect("shift", "bad end", FocusLockCore.shiftEndFile("x", by: 60) ?? "nil", "nil")
+    expect("shift", "pomodoro", FocusLockCore.shiftPomodoroFile("1500 300 4 1000\n", by: 60) ?? "nil", "1500 300 4 1060\n")
+    expect("shift", "netblock",
+           FocusLockCore.shiftNetblockRequest("session 5\nend 1000\npomodoro 1500 300 4 900\nhost a.com\n", endBy: 60, startBy: 60),
+           "session 5\nend 1060\npomodoro 1500 300 4 960\nhost a.com\n")
+    expect("shift", "netblock end only",
+           FocusLockCore.shiftNetblockRequest("session 5\nend 1000\n", endBy: 900, startBy: 0), "session 5\nend 1900\n")
+
+    // Extending: up to 12 hours from now, at least a minute
+    expect("extend", "15 min", "\(FocusLockCore.extensionAllowed(end: 2000, now: 1000, wanted: 900) ?? -1)", "900")
+    expect("extend", "capped", "\(FocusLockCore.extensionAllowed(end: 1000 + 43000, now: 1000, wanted: 900) ?? -1)", "200")
+    expect("extend", "full", "\(FocusLockCore.extensionAllowed(end: 1000 + 43170, now: 1000, wanted: 900) ?? -1)", "-1")
+    expect("extend", "ended", "\(FocusLockCore.extensionAllowed(end: 900, now: 1000, wanted: 900) ?? -1)", "-1")
 }

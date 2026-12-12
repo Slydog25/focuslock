@@ -719,6 +719,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     var lastTextStatus: TextWatcher.Status = .disabled
 
     var session: SessionGuard?
+    var lockStatusItem: LockStatusItem?
+    var extendButtons: [NSButton] = []
 
     // Pomodoro
     var pomodoro: Pomodoro?
@@ -799,6 +801,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         self.session = session
         endTime = session.end
         lockStartedAt = session.start
+        lockStatusItem = LockStatusItem(app: self)
 
         lockIn = session.lockIn
         if lockIn == nil {
@@ -1013,6 +1016,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         clockLabels.removeAll()
         progressFills.removeAll()
         progressTracks.removeAll()
+        extendButtons.removeAll()
         coverView = nil
         coverContainer = nil
         mainWindow = nil
@@ -1180,6 +1184,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             header.addArrangedSubview(focusLabel)
             focusTitleLabels.append(focusLabel)
             _ = makeCountdown(into: header)
+
+            // Adding time needs no code; it's never a way out (timer and "until" locks only)
+            let extend = ConfirmButton(title: "Add 15 min", confirmTitle: "Click again to add 15 min",
+                                       size: 12, color: NSColor.white.withAlphaComponent(0.5),
+                                       symbol: "plus.circle") { [weak self] in
+                self?.extendLock(by: 15 * 60)
+            }
+            extend.isHidden = !(session?.canExtend ?? false)
+            header.addArrangedSubview(extend)
+            extendButtons.append(extend)
 
             // --- Bottom: emergency unlock ---
             let bottom = column(10)
@@ -1441,7 +1455,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
     func tick() {
         guard let session = session else { cleanupAndExit() }
+        // Setting the clock forward moves the session with it, so it can't end the lock early
+        session.checkClock()
+        if let secs = session.takeExtendRequest() { session.extend(by: secs) }
         endTime = session.end
+        lockStartedAt = session.start
+        lockStatusItem?.refresh()
+        let canExtend = session.canExtend
+        for b in extendButtons where b.isHidden == canExtend { b.isHidden = !canExtend }
         if Date() >= endTime {
             cleanupAndExit()
         }
@@ -3021,18 +3042,21 @@ extension AppDelegate {
         PassPolicy.parse(session?.files[passesFile.path] ?? "")
     }
 
+    /// Now for the weekly pass count: setting the clock forward a week doesn't free up a pass.
+    var passNow: Date { session?.trustedNow ?? Date() }
+
     /// Text for the pass button, or nil when there's no pass to use.
     var passButtonTitle: String? {
-        sessionPasses.remaining(at: Date()) > 0 ? "Use emergency pass" : nil
+        sessionPasses.remaining(at: passNow) > 0 ? "Use emergency pass" : nil
     }
 
     /// Ends the lock with a pass, if one is left this week.
     func useEmergencyPass() {
-        guard let used = sessionPasses.using(at: Date()) else {
+        guard let used = sessionPasses.using(at: passNow) else {
             flLog("pass: none left")
             return
         }
-        flLog("pass: used, \(used.remaining(at: Date())) left")
+        flLog("pass: used, \(used.remaining(at: passNow)) left")
         // Recorded after the session's files stop being guarded (the lock is over by then)
         session?.finish()
         try? PassStore.save(used)
@@ -3112,8 +3136,11 @@ struct Main {
                   let t = TimeInterval(s.trimmingCharacters(in: .whitespacesAndNewlines)) else { return false }
             return Date(timeIntervalSince1970: t) > Date()
         }() || CodeCustody.sessionActive
+        // The login agent for the menu bar item: a running lock shows its own
+        if args.contains("--menubar") && lockActive { exit(0) }
         guard args.contains("--lock") || lockActive else {
-            LauncherController.run()   // opened from Finder/Dock: show the launcher window
+            // Opened from Finder/Dock: show the launcher window. At login: just the menu bar item.
+            LauncherController.run(hidden: args.contains("--menubar"))
             return
         }
         // Opened from Finder or the Dock while the lock is already running (during a break, say):

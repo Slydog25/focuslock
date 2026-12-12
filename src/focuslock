@@ -54,6 +54,7 @@ Usage:
   focuslock textphrase off   Disable text-message unlock
   focuslock pomodoro [25/5x4]  Focus/break rounds (minutes; s suffix for seconds)
   focuslock pass             End the lock with an emergency pass, if one is left
+  focuslock extend [DURATION]  Add time to the running lock (default 15m; not Pomodoro)
 
   Options for start, until and pomodoro:
     --app APP          Stay in chosen apps (repeatable)
@@ -975,6 +976,40 @@ cmd_pass() {
   exit 1
 }
 
+# Ask the running lock to add time. Adding time needs no code; it's never a way out.
+cmd_extend() {
+  if ! is_locked; then
+    echo "Not locked" >&2
+    exit 1
+  fi
+  if [[ -f "$POMODORO" ]]; then
+    echo "A Pomodoro session can't be extended" >&2
+    exit 1
+  fi
+  local secs old new i
+  secs=$(parse_duration "${1:-15m}")
+  (( secs >= 60 )) || { echo "Add at least a minute" >&2; exit 1; }
+  old=$(tr -d '[:space:]' < "$STATE")
+  ( umask 077; printf '%s\n' "$secs" > "$SUPPORT/extend-request" )
+  for (( i = 0; i < 50; i++ )); do
+    sleep 0.1
+    [[ -e "$SUPPORT/extend-request" ]] || break
+  done
+  if [[ -e "$SUPPORT/extend-request" ]]; then
+    rm -f "$SUPPORT/extend-request"
+    echo "The lock isn't answering" >&2
+    exit 1
+  fi
+  sleep 0.2
+  new=$(tr -d '[:space:]' < "$STATE" 2>/dev/null || echo 0)
+  if [[ "$new" =~ ^[0-9]+$ ]] && (( new > old )); then
+    printf 'Locked until %s\n' "$(date -r "$new" '+%-I:%M %p')"
+  else
+    echo "Can't add more: a lock ends at most 12 hours from now" >&2
+    exit 1
+  fi
+}
+
 cmd_setup() {
   "$APP_BIN" --setup
 }
@@ -996,6 +1031,7 @@ main() {
     pomodoro) cmd_pomodoro "$@" ;;
     setup) cmd_setup ;;
     pass) cmd_pass ;;
+    extend) cmd_extend "$@" ;;
     profile|profiles|schedule|schedules|history|passes|netblock|categories)
       [[ "$cmd" == profiles ]] && cmd=profile
       [[ "$cmd" == schedules ]] && cmd=schedule

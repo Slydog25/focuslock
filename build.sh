@@ -18,8 +18,8 @@ OBJ=build/obj; mkdir -p $OBJ
 for arch in arm64 x86_64; do
   swiftc -O -swift-version 5 -parse-as-library -target $arch-apple-macos14 \
     src/Core.swift src/FocusLock.swift src/Launcher.swift src/Tutorial.swift src/LockIn.swift \
-    src/Session.swift src/Updates.swift src/Plans.swift src/Features.swift src/LauncherViews.swift \
-    -o "$OBJ/FocusLock-$arch" -framework Cocoa -framework CryptoKit -framework SwiftUI -framework Charts
+    src/Session.swift src/Updates.swift src/Plans.swift src/Features.swift src/LauncherViews.swift src/MenuBar.swift \
+    -o "$OBJ/FocusLock-$arch" -framework Cocoa -framework CryptoKit -framework SwiftUI -framework Charts -framework UserNotifications
 done
 lipo -create "$OBJ/FocusLock-arm64" "$OBJ/FocusLock-x86_64" -output "$APP/Contents/MacOS/FocusLock"
 # The launcher starts locks through the bundled CLI
